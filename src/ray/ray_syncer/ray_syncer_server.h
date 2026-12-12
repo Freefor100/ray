@@ -39,18 +39,22 @@ class RayServerBidiReactor : public RaySyncerBidiReactorBase<ServerBidiReactor> 
   RayServerBidiReactor(
       grpc::CallbackServerContext *server_context,
       instrumented_io_context &io_context,
+      std::string remote_node_id,
       const std::string &local_node_id,
-      std::function<void(std::vector<std::shared_ptr<const RaySyncMessage>>)>
+      std::function<void(RayServerBidiReactor &,
+                         std::vector<std::shared_ptr<const RaySyncMessage>>)>
           message_processor,
       std::function<void(RaySyncerBidiReactor *, bool)> cleanup_cb,
       std::shared_ptr<const ray::rpc::AuthenticationToken> auth_token,
       ray::rpc::AuthenticationTokenValidator &auth_token_validator,
       size_t max_batch_size,
-      uint64_t max_batch_delay_ms);
+      uint64_t max_batch_delay_ms,
+      instrumented_io_context *receive_context = nullptr);
 
   ~RayServerBidiReactor() override = default;
 
   bool IsFinished() const { return finished_.load(); }
+  static std::string GetNodeIDFromServerContext(grpc::CallbackServerContext *context);
 
  private:
   void DoDisconnect() override;
@@ -77,6 +81,7 @@ class RayServerBidiReactor : public RaySyncerBidiReactorBase<ServerBidiReactor> 
 
   /// Track if Finish() has been called to avoid using a reactor that is terminating
   std::atomic<bool> finished_{false};
+  bool started_ = false;
 
   FRIEND_TEST(SyncerReactorTest, TestReactorFailure);
 };

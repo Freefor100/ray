@@ -33,6 +33,8 @@
 #include "ray/rpc/authentication/authentication_token_validator.h"
 #include "src/ray/protobuf/ray_syncer.grpc.pb.h"
 
+class InstrumentedIOContextWithThread;
+
 namespace ray::syncer {
 
 using ray::rpc::syncer::CommandsSyncMessage;
@@ -82,10 +84,16 @@ struct ReceiverInterface {
 // Forward declaration of internal structures
 class NodeState;
 class RaySyncerBidiReactor;
+class SendShard;
+
+/// Threading for incoming server streams. Raylet uses the shared context by default.
+struct RaySyncerServerThreads {
+  int64_t receive = 1;
+  int64_t send = 0;
+};
 
 /// RaySyncer is an embedding service for component synchronization.
-/// All operations in this class needs to be finished GetIOContext()
-/// for thread-safety.
+/// The primary io context owns NodeState and the connection registry.
 /// RaySyncer is the control plane to make sure all connections eventually
 /// have the latest view of the cluster components registered.
 /// RaySyncer has two components:
@@ -109,8 +117,12 @@ class RaySyncer {
             const std::string &node_id,
             size_t max_batch_size,
             uint64_t max_batch_delay_ms,
-            MessagesReceivedCallback on_messages_received = {});
+            MessagesReceivedCallback on_messages_received = {},
+            RaySyncerServerThreads server_threads = {});
   ~RaySyncer();
+
+  /// Drain server work after gRPC shutdown and before stopping the primary io context.
+  void DrainServerThreads();
 
   /// Connect to a node.
   /// TODO (iycheng): Introduce grpc channel pool and use node_id
@@ -169,6 +181,10 @@ class RaySyncer {
 
  private:
   void Connect(std::shared_ptr<RaySyncerBidiReactor> connection);
+  void ApplyAndBroadcast(std::vector<std::shared_ptr<const RaySyncMessage>> messages);
+  void ReplaceServerConnection(std::shared_ptr<RaySyncerBidiReactor> connection);
+  SendShard *GetSendShard(const std::string &node_id);
+  instrumented_io_context &GetReceiveContext(const std::string &node_id);
 
   std::shared_ptr<bool> stopped_;
 
@@ -200,11 +216,15 @@ class RaySyncer {
   /// creates.
   MessagesReceivedCallback on_messages_received_;
 
+  std::vector<std::unique_ptr<InstrumentedIOContextWithThread>> receive_threads_;
+  std::vector<std::unique_ptr<SendShard>> send_shards_;
+
   friend class RaySyncerService;
   /// Test purpose
   friend struct SyncerServerTest;
   FRIEND_TEST(SyncerTest, Broadcast);
   FRIEND_TEST(SyncerTest, Reconnect);
+  FRIEND_TEST(SyncerTest, ShardedServerBroadcastAndReconnect);
   FRIEND_TEST(SyncerTest, Test1To1);
   FRIEND_TEST(SyncerTest, Test1ToN);
   FRIEND_TEST(SyncerTest, TestMToN);

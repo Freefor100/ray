@@ -24,9 +24,8 @@
 
 namespace ray::syncer {
 
-namespace {
-
-std::string GetNodeIDFromServerContext(grpc::CallbackServerContext *server_context) {
+std::string RayServerBidiReactor::GetNodeIDFromServerContext(
+    grpc::CallbackServerContext *server_context) {
   const auto &metadata = server_context->client_metadata();
   auto iter = metadata.find("node_id");
   // Validate before NodeID::FromHex, which logs an error on malformed input. This runs
@@ -41,25 +40,29 @@ std::string GetNodeIDFromServerContext(grpc::CallbackServerContext *server_conte
   return NodeID::FromHex(std::string(iter->second.begin(), iter->second.end())).Binary();
 }
 
-}  // namespace
-
 RayServerBidiReactor::RayServerBidiReactor(
     grpc::CallbackServerContext *server_context,
     instrumented_io_context &io_context,
+    std::string remote_node_id,
     const std::string &local_node_id,
-    std::function<void(std::vector<std::shared_ptr<const RaySyncMessage>>)>
+    std::function<void(RayServerBidiReactor &,
+                       std::vector<std::shared_ptr<const RaySyncMessage>>)>
         message_processor,
     std::function<void(RaySyncerBidiReactor *, bool)> cleanup_cb,
     std::shared_ptr<const ray::rpc::AuthenticationToken> auth_token,
     ray::rpc::AuthenticationTokenValidator &auth_token_validator,
     size_t max_batch_size,
-    uint64_t max_batch_delay_ms)
+    uint64_t max_batch_delay_ms,
+    instrumented_io_context *receive_context)
     : RaySyncerBidiReactorBase<ServerBidiReactor>(
           io_context,
-          GetNodeIDFromServerContext(server_context),
-          std::move(message_processor),
+          std::move(remote_node_id),
+          [this, message_processor = std::move(message_processor)](auto messages) {
+            message_processor(*this, std::move(messages));
+          },
           max_batch_size,
-          max_batch_delay_ms),
+          max_batch_delay_ms,
+          receive_context),
       cleanup_cb_(std::move(cleanup_cb)),
       server_context_(server_context),
       auth_token_(std::move(auth_token)),
@@ -105,6 +108,7 @@ RayServerBidiReactor::RayServerBidiReactor(
   StartSendInitialMetadata();
 
   // Start pulling from remote
+  started_ = true;
   StartPull();
 }
 
@@ -113,14 +117,15 @@ void RayServerBidiReactor::DoDisconnect() {
 }
 
 void RayServerBidiReactor::OnCancel() {
-  io_context_.dispatch([this]() { Disconnect(); }, "");
+  io_context_.dispatch([this, self = self_ref_]() { Disconnect(); }, "");
 }
 
 void RayServerBidiReactor::OnDone() {
   io_context_.dispatch(
-      [this, cleanup_cb = cleanup_cb_, remote_node_id = GetRemoteNodeID()]() {
-        cleanup_cb(this, false);
-        self_ref_.reset();
+      [this, self = std::move(self_ref_)]() {
+        if (started_) {
+          cleanup_cb_(this, false);
+        }
       },
       "");
 }

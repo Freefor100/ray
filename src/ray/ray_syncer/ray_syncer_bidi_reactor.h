@@ -67,7 +67,7 @@ using ray::rpc::syncer::ResourceViewSyncMessage;
 /// | StartWrite | <--> | OnWriteDone | ------------------------------------------------------------------+
 /// +------------+      +-------------+
 // clang-format on
-class RaySyncerBidiReactor {
+class RaySyncerBidiReactor : public std::enable_shared_from_this<RaySyncerBidiReactor> {
  public:
   explicit RaySyncerBidiReactor(std::string remote_node_id)
       : remote_node_id_(std::move(remote_node_id)) {}

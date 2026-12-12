@@ -16,6 +16,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -53,9 +54,11 @@ class RaySyncerBidiReactorBase : public RaySyncerBidiReactor, public T {
       std::function<void(std::vector<std::shared_ptr<const RaySyncMessage>>)>
           message_processor,
       size_t max_batch_size,
-      uint64_t max_batch_delay_ms)
+      uint64_t max_batch_delay_ms,
+      instrumented_io_context *receive_context = nullptr)
       : RaySyncerBidiReactor(std::move(remote_node_id)),
         io_context_(io_context),
+        receive_context_(receive_context == nullptr ? io_context : *receive_context),
         message_processor_(std::move(message_processor)),
         max_batch_size_(max_batch_size),
         max_batch_delay_ms_(std::chrono::milliseconds(max_batch_delay_ms)),
@@ -83,15 +86,10 @@ class RaySyncerBidiReactorBase : public RaySyncerBidiReactor, public T {
       return false;
     }
 
-    auto &node_versions = GetNodeComponentVersions(message->node_id());
-    if (node_versions[message_type] >= message->version()) {
-      RAY_LOG(DEBUG) << "Dropping sync message with stale version. latest version: "
-                     << node_versions[message_type]
-                     << ", dropped message version: " << message->version();
+    if (AdvanceVersion(*message) >= message->version()) {
       return false;
     }
 
-    node_versions[message_type] = message->version();
     sending_buffer_[std::make_pair(message->node_id(), message->message_type())] =
         std::move(message);
     // sending_buffer_ size can be greater than max_batch_size_ as previous message batch
@@ -111,7 +109,7 @@ class RaySyncerBidiReactorBase : public RaySyncerBidiReactor, public T {
         batch_timer_active_ = true;
         batch_timer_.expires_after(max_batch_delay_ms_);
         // Use weak_ptr to avoid use-after-free when the reactor is destroyed.
-        auto weak_self = std::weak_ptr<RaySyncerBidiReactor>(self_ref_);
+        auto weak_self = weak_from_this();
         batch_timer_.async_wait([weak_self, this](const boost::system::error_code &ec) {
           auto self = weak_self.lock();
           if (!self) {
@@ -146,6 +144,23 @@ class RaySyncerBidiReactorBase : public RaySyncerBidiReactor, public T {
   instrumented_io_context &io_context_;
 
  private:
+  instrumented_io_context &receive_context_;
+
+  int64_t AdvanceVersion(const RaySyncMessage &message) {
+    // Both directions use the same version filter. Only a split reactor shares it
+    // between executors. Holding this lock never involves a gRPC write or a callback.
+    std::optional<absl::MutexLock> lock;
+    if (&receive_context_ != &io_context_) {
+      lock.emplace(&versions_mutex_);
+    }
+    auto &version = GetNodeComponentVersions(message.node_id())[message.message_type()];
+    const int64_t previous = version;
+    if (version < message.version()) {
+      version = message.version();
+    }
+    return previous;
+  }
+
   void ProcessBufferedSyncMessages() {
     ReceivedBuffer buffer;
     {
@@ -161,22 +176,15 @@ class RaySyncerBidiReactorBase : public RaySyncerBidiReactor, public T {
     std::vector<std::shared_ptr<const RaySyncMessage>> accepted;
     accepted.reserve(buffer.size());
     for (auto &[key, message] : buffer) {
-      const int message_type = static_cast<int>(message.message_type());
-      auto &node_versions = GetNodeComponentVersions(message.node_id());
-      RAY_LOG(DEBUG) << absl::StrFormat(
-          "Receive update: message_type=%d, message_version=%d, local_message_version=%d",
-          message_type,
-          message.version(),
-          node_versions[message_type]);
-      if (node_versions[message_type] < message.version()) {
-        node_versions[message_type] = message.version();
+      const int64_t previous = AdvanceVersion(message);
+      if (previous < message.version()) {
         accepted.push_back(std::make_shared<RaySyncMessage>(std::move(message)));
       } else {
         RAY_LOG_EVERY_MS(WARNING, 1000)
             << "Drop message received from " << NodeID::FromBinary(message.node_id())
             << " because the message version " << message.version()
-            << " is older than the local version " << node_versions[message_type]
-            << ". Message type: " << message_type;
+            << " is older than the local version " << previous
+            << ". Message type: " << message.message_type();
       }
     }
     if (!accepted.empty()) {
@@ -235,7 +243,7 @@ class RaySyncerBidiReactorBase : public RaySyncerBidiReactor, public T {
 
   void OnWriteDone(bool ok) override {
     io_context_.dispatch(
-        [this, disconnected = IsDisconnected(), ok]() {
+        [this, self = self_ref_, disconnected = IsDisconnected(), ok]() {
           if (*disconnected) {
             return;
           }
@@ -253,7 +261,7 @@ class RaySyncerBidiReactorBase : public RaySyncerBidiReactor, public T {
   void OnReadDone(bool ok) override {
     if (!ok) {
       io_context_.dispatch(
-          [this]() {
+          [this, self = self_ref_]() {
             RAY_LOG_EVERY_MS(INFO, 1000) << "Failed to read a message from node: "
                                          << NodeID::FromBinary(GetRemoteNodeID());
             Disconnect();
@@ -309,8 +317,9 @@ class RaySyncerBidiReactorBase : public RaySyncerBidiReactor, public T {
     // task is queued and this read must post one. If not, a task is already queued and
     // will pick up all messages in the buffer later.
     if (buffer_was_empty) {
-      io_context_.dispatch([this]() { ProcessBufferedSyncMessages(); },
-                           "RaySyncer.ProcessBufferedSyncMessages");
+      receive_context_.dispatch(
+          [this, self = self_ref_]() { ProcessBufferedSyncMessages(); },
+          "RaySyncer.ProcessBufferedSyncMessages");
     }
   }
 
@@ -353,6 +362,7 @@ class RaySyncerBidiReactorBase : public RaySyncerBidiReactor, public T {
   /// We'll filter the received or sent messages when the message is stale.
   absl::flat_hash_map<std::string, std::array<int64_t, kComponentArraySize>>
       node_versions_;
+  absl::Mutex versions_mutex_;
 
   bool sending_ = false;
 

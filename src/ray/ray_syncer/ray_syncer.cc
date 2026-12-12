@@ -15,25 +15,133 @@
 #include "ray/ray_syncer/ray_syncer.h"
 
 #include <functional>
+#include <future>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/hash/hash.h"
+#include "absl/synchronization/mutex.h"
 #include "ray/asio/asio_util.h"
-#include "ray/common/ray_config.h"
 #include "ray/ray_syncer/node_state.h"
 #include "ray/ray_syncer/ray_syncer_client.h"
 #include "ray/ray_syncer/ray_syncer_server.h"
 
 namespace ray::syncer {
 
+namespace {
+
+void DrainContext(instrumented_io_context &context) {
+  std::promise<void> barrier;
+  auto done = barrier.get_future();
+  boost::asio::post(context.get_executor(),
+                    [barrier = std::move(barrier)]() mutable { barrier.set_value(); });
+  done.get();
+}
+
+}  // namespace
+
+/// Owns outbound state for a disjoint set of server streams. Only the primary
+/// context publishes work or changes membership, and only this worker touches
+/// its reactors' send buffers, batch timers and outstanding writes.
+class SendShard {
+ public:
+  explicit SendShard(size_t index) : worker_("sync_tx_" + std::to_string(index)) {}
+  ~SendShard() { worker_.Stop(); }
+
+  instrumented_io_context &Context() { return worker_.GetIoService(); }
+
+  void Add(std::shared_ptr<RaySyncerBidiReactor> reactor,
+           std::vector<std::shared_ptr<const RaySyncMessage>> snapshot) {
+    // A pending broadcast may only include updates on its side of this membership
+    // change. The new stream starts from the snapshot taken at registration.
+    pending_.reset();
+    boost::asio::post(
+        Context().get_executor(),
+        [this, reactor = std::move(reactor), snapshot = std::move(snapshot)]() {
+          reactors_.emplace(reactor->GetRemoteNodeID(), reactor);
+          for (const auto &message : snapshot) {
+            reactor->PushToSendingQueue(message);
+          }
+        });
+  }
+
+  void Remove(const std::shared_ptr<RaySyncerBidiReactor> &reactor, bool disconnect) {
+    pending_.reset();
+    boost::asio::post(Context().get_executor(), [this, reactor, disconnect]() {
+      const auto iter = reactors_.find(reactor->GetRemoteNodeID());
+      if (iter != reactors_.end() && iter->second == reactor) {
+        reactors_.erase(iter);
+      }
+      if (disconnect) {
+        reactor->Disconnect();
+      }
+    });
+  }
+
+  void Publish(const std::vector<std::shared_ptr<const RaySyncMessage>> &messages) {
+    if (pending_) {
+      absl::MutexLock lock(&pending_->mutex);
+      if (!pending_->taken) {
+        Merge(pending_->messages, messages);
+        return;
+      }
+    }
+
+    pending_ = std::make_shared<Pending>();
+    {
+      absl::MutexLock lock(&pending_->mutex);
+      Merge(pending_->messages, messages);
+    }
+    boost::asio::post(Context().get_executor(), [this, batch = pending_]() {
+      Updates updates;
+      {
+        absl::MutexLock lock(&batch->mutex);
+        batch->taken = true;
+        updates.swap(batch->messages);
+      }
+      for (const auto &[_, message] : updates) {
+        for (const auto &[_, reactor] : reactors_) {
+          reactor->PushToSendingQueue(message);
+        }
+      }
+    });
+  }
+
+ private:
+  using Updates = absl::flat_hash_map<std::pair<std::string, MessageType>,
+                                      std::shared_ptr<const RaySyncMessage>>;
+
+  struct Pending {
+    absl::Mutex mutex;
+    Updates messages ABSL_GUARDED_BY(mutex);
+    bool taken ABSL_GUARDED_BY(mutex) = false;
+  };
+
+  static void Merge(Updates &pending,
+                    const std::vector<std::shared_ptr<const RaySyncMessage>> &messages) {
+    for (const auto &message : messages) {
+      auto [it, inserted] = pending.try_emplace(
+          std::make_pair(message->node_id(), message->message_type()), message);
+      if (!inserted && it->second->version() < message->version()) {
+        it->second = message;
+      }
+    }
+  }
+
+  InstrumentedIOContextWithThread worker_;
+  std::shared_ptr<Pending> pending_;  // Primary context only.
+  absl::flat_hash_map<std::string, std::shared_ptr<RaySyncerBidiReactor>> reactors_;
+};
+
 RaySyncer::RaySyncer(instrumented_io_context &io_context,
                      std::shared_ptr<PeriodicalRunnerInterface> periodical_runner,
                      const std::string &local_node_id,
                      size_t max_batch_size,
                      uint64_t max_batch_delay_ms,
-                     MessagesReceivedCallback on_messages_received)
+                     MessagesReceivedCallback on_messages_received,
+                     RaySyncerServerThreads server_threads)
     : io_context_(io_context),
       local_node_id_(local_node_id),
       node_state_(std::make_unique<NodeState>()),
@@ -42,6 +150,15 @@ RaySyncer::RaySyncer(instrumented_io_context &io_context,
       max_batch_delay_ms_(max_batch_delay_ms),
       on_messages_received_(std::move(on_messages_received)) {
   stopped_ = std::make_shared<bool>(false);
+  RAY_CHECK_GE(server_threads.receive, 1);
+  RAY_CHECK_GE(server_threads.send, 0);
+  for (int64_t i = 1; i < server_threads.receive; ++i) {
+    receive_threads_.push_back(std::make_unique<InstrumentedIOContextWithThread>(
+        "sync_rx_" + std::to_string(i)));
+  }
+  for (int64_t i = 0; i < server_threads.send; ++i) {
+    send_shards_.push_back(std::make_unique<SendShard>(i));
+  }
 }
 
 RaySyncer::~RaySyncer() {
@@ -51,6 +168,36 @@ RaySyncer::~RaySyncer() {
       reactor->Disconnect();
     }
   });
+}
+
+void RaySyncer::DrainServerThreads() {
+  if (receive_threads_.empty() && send_shards_.empty()) {
+    return;
+  }
+  for (auto &thread : receive_threads_) {
+    DrainContext(thread->GetIoService());
+  }
+  for (auto &shard : send_shards_) {
+    // OnDone cleanup runs on the sending context before returning to the primary.
+    DrainContext(shard->Context());
+  }
+  DrainContext(io_context_);
+  for (auto &shard : send_shards_) {
+    // Drain final disconnects and any last broadcast from the primary context.
+    DrainContext(shard->Context());
+  }
+}
+
+SendShard *RaySyncer::GetSendShard(const std::string &node_id) {
+  if (send_shards_.empty()) {
+    return nullptr;
+  }
+  return send_shards_[absl::HashOf(node_id) % send_shards_.size()].get();
+}
+
+instrumented_io_context &RaySyncer::GetReceiveContext(const std::string &node_id) {
+  const size_t index = absl::HashOf(node_id) % (receive_threads_.size() + 1);
+  return index == 0 ? io_context_ : receive_threads_[index - 1]->GetIoService();
 }
 
 std::shared_ptr<const RaySyncMessage> RaySyncer::GetSyncMessage(
@@ -86,6 +233,7 @@ std::vector<std::string> RaySyncer::GetAllConnectedNodeIDs() const {
 
 void RaySyncer::Connect(const std::string &node_id,
                         std::shared_ptr<grpc::Channel> channel) {
+  RAY_CHECK(send_shards_.empty()) << "Send shards are for server streams";
   boost::asio::dispatch(
       io_context_.get_executor(), std::packaged_task<void()>([=]() {
         auto stub = ray::rpc::syncer::RaySyncer::NewStub(channel);
@@ -139,6 +287,8 @@ void RaySyncer::Connect(std::shared_ptr<RaySyncerBidiReactor> reactor) {
         auto is_new = sync_reactors_.emplace(reactor->GetRemoteNodeID(), reactor).second;
         RAY_CHECK(is_new) << NodeID::FromBinary(reactor->GetRemoteNodeID())
                           << " has already registered.";
+        auto *shard = GetSendShard(reactor->GetRemoteNodeID());
+        std::vector<std::shared_ptr<const RaySyncMessage>> snapshot;
         // Send the view for new connections.
         for (const auto &[_, messages] : node_state_->GetClusterView()) {
           for (const auto &message : messages) {
@@ -149,10 +299,26 @@ void RaySyncer::Connect(std::shared_ptr<RaySyncerBidiReactor> reactor) {
                            << NodeID::FromBinary(GetLocalNodeID()) << " to "
                            << NodeID::FromBinary(reactor->GetRemoteNodeID()) << " about "
                            << NodeID::FromBinary(message->node_id());
-            reactor->PushToSendingQueue(message);
+            if (shard == nullptr) {
+              reactor->PushToSendingQueue(message);
+            } else {
+              snapshot.push_back(message);
+            }
           }
         }
+        if (shard != nullptr) {
+          shard->Add(reactor, std::move(snapshot));
+        }
       }))
+      .get();
+}
+
+void RaySyncer::ReplaceServerConnection(std::shared_ptr<RaySyncerBidiReactor> reactor) {
+  boost::asio::dispatch(io_context_.get_executor(),
+                        std::packaged_task<void()>([this, reactor]() {
+                          Disconnect(reactor->GetRemoteNodeID());
+                          Connect(reactor);
+                        }))
       .get();
 }
 
@@ -165,7 +331,11 @@ void RaySyncer::Disconnect(const std::string &node_id) {
 
     auto reactor = iter->second;
     sync_reactors_.erase(iter);
-    reactor->Disconnect();
+    if (auto *shard = GetSendShard(node_id)) {
+      shard->Remove(reactor, /*disconnect=*/true);
+    } else {
+      reactor->Disconnect();
+    }
   });
   boost::asio::dispatch(io_context_.get_executor(), std::move(task)).get();
 }
@@ -215,50 +385,80 @@ void RaySyncer::BroadcastMessages(
     std::vector<std::shared_ptr<const RaySyncMessage>> messages) {
   io_context_.dispatch(
       [this, messages = std::move(messages)]() mutable {
-        for (const auto &accepted :
-             node_state_->ConsumeSyncMessages(std::move(messages))) {
-          for (auto &reactor : sync_reactors_) {
-            reactor.second->PushToSendingQueue(accepted);
-          }
-        }
+        ApplyAndBroadcast(std::move(messages));
       },
       "RaySyncer.BroadcastMessages");
 }
 
+void RaySyncer::ApplyAndBroadcast(
+    std::vector<std::shared_ptr<const RaySyncMessage>> messages) {
+  auto accepted = node_state_->ConsumeSyncMessages(std::move(messages));
+  if (accepted.empty()) {
+    return;
+  }
+  if (send_shards_.empty()) {
+    for (const auto &message : accepted) {
+      for (const auto &[_, reactor] : sync_reactors_) {
+        reactor->PushToSendingQueue(message);
+      }
+    }
+  } else {
+    for (auto &shard : send_shards_) {
+      shard->Publish(accepted);
+    }
+  }
+}
+
 SyncStreamReactor *RaySyncerService::StartSync(grpc::CallbackServerContext *context) {
+  auto remote_node_id = RayServerBidiReactor::GetNodeIDFromServerContext(context);
+  auto *shard = syncer_.GetSendShard(remote_node_id);
+  auto &receive_context = syncer_.GetReceiveContext(remote_node_id);
   auto reactor = std::make_shared<RayServerBidiReactor>(
       context,
-      syncer_.GetIOContext(),
+      shard == nullptr ? syncer_.GetIOContext() : shard->Context(),
+      std::move(remote_node_id),
       syncer_.GetLocalNodeID(),
       /*message_processor=*/
-      [this](auto messages) mutable { syncer_.BroadcastMessages(std::move(messages)); },
+      [this](auto &source, auto messages) {
+        syncer_.GetIOContext().dispatch(
+            [this,
+             source = source.shared_from_this(),
+             messages = std::move(messages)]() mutable {
+              const auto it = syncer_.sync_reactors_.find(source->GetRemoteNodeID());
+              if (it != syncer_.sync_reactors_.end() && it->second == source) {
+                syncer_.ApplyAndBroadcast(std::move(messages));
+              }
+            },
+            "RaySyncer.ConsumeServerMessages");
+      },
       /*cleanup_cb=*/
-      [this](RaySyncerBidiReactor *bidi_reactor, bool reconnect) mutable {
-        // No need to reconnect for server side.
+      [this](RaySyncerBidiReactor *bidi_reactor, bool reconnect) {
         RAY_CHECK(!reconnect);
-        const auto &node_id = bidi_reactor->GetRemoteNodeID();
-        auto iter = syncer_.sync_reactors_.find(node_id);
-        if (iter != syncer_.sync_reactors_.end()) {
-          if (iter->second.get() != bidi_reactor) {
-            // There is a new connection to the node, no need to clean up.
-            // This can happen when there is transient network error and the client
-            // reconnects. The sequence of events are:
-            // 1. Client reconnects, StartSync is called
-            // 2. syncer_.Disconnect is called and the old reactor is removed from
-            // sync_reactors_
-            // 3. syncer_.Connect is called and the new reactor is added to sync_reactors_
-            // 4. OnDone method of the old reactor is called which calls this cleanup_cb_
-            return;
-          }
-          syncer_.sync_reactors_.erase(iter);
-        }
-        RAY_LOG(INFO).WithField(NodeID::FromBinary(node_id)) << "Connection is broken.";
-        syncer_.node_state_->RemoveNode(node_id);
+        syncer_.GetIOContext().dispatch(
+            [this, reactor = bidi_reactor->shared_from_this()]() {
+              const auto &node_id = reactor->GetRemoteNodeID();
+              const auto iter = syncer_.sync_reactors_.find(node_id);
+              if (iter != syncer_.sync_reactors_.end()) {
+                // An old stream may finish after its replacement has registered.
+                if (iter->second != reactor) {
+                  return;
+                }
+                if (auto *connection_shard = syncer_.GetSendShard(node_id)) {
+                  connection_shard->Remove(reactor, /*disconnect=*/false);
+                }
+                syncer_.sync_reactors_.erase(iter);
+              }
+              RAY_LOG(INFO).WithField(NodeID::FromBinary(node_id))
+                  << "Connection is broken.";
+              syncer_.node_state_->RemoveNode(node_id);
+            },
+            "RaySyncer.RemoveServerConnection");
       },
       /*auth_token=*/auth_token_,
       /*auth_token_validator=*/auth_token_validator_,
       /*max_batch_size=*/syncer_.max_batch_size_,
-      /*max_batch_delay_ms=*/syncer_.max_batch_delay_ms_);
+      /*max_batch_delay_ms=*/syncer_.max_batch_delay_ms_,
+      &receive_context);
   RAY_LOG(DEBUG).WithField(NodeID::FromBinary(reactor->GetRemoteNodeID()))
       << "Get connection";
 
@@ -270,11 +470,7 @@ SyncStreamReactor *RaySyncerService::StartSync(grpc::CallbackServerContext *cont
     return reactor.get();
   }
 
-  // Disconnect exiting connection if there is any.
-  // This can happen when there is transient network error
-  // and the client reconnects.
-  syncer_.Disconnect(reactor->GetRemoteNodeID());
-  syncer_.Connect(reactor);
+  syncer_.ReplaceServerConnection(reactor);
   return reactor.get();
 }
 

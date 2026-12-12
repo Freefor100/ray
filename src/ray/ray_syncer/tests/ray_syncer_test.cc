@@ -541,7 +541,8 @@ struct SyncerServerTest {
 
   SyncerServerTest(std::string port,
                    NodeID node_id,
-                   MessagesReceivedCallback on_messages_received)
+                   MessagesReceivedCallback on_messages_received,
+                   RaySyncerServerThreads server_threads = {})
       : work_guard(io_context.get_executor()) {
     this->server_port = port;
     // Setup io context
@@ -554,7 +555,8 @@ struct SyncerServerTest {
                                          node_id.Binary(),
                                          1,
                                          0,
-                                         std::move(on_messages_received));
+                                         std::move(on_messages_received),
+                                         server_threads);
     thread = std::make_unique<std::thread>([this] { io_context.run(); });
 
     auto server_address = BuildAddress("0.0.0.0", port);
@@ -673,6 +675,7 @@ struct SyncerServerTest {
     }
 
     server->Shutdown();
+    syncer->DrainServerThreads();
 
     io_context.stop();
     thread->join();
@@ -772,9 +775,10 @@ class SyncerTest : public ::testing::Test {
 
   SyncerServerTest &MakeServer(std::string port,
                                NodeID node_id,
-                               MessagesReceivedCallback on_messages_received) {
+                               MessagesReceivedCallback on_messages_received,
+                               RaySyncerServerThreads server_threads = {}) {
     servers.emplace_back(std::make_unique<SyncerServerTest>(
-        port, std::move(node_id), std::move(on_messages_received)));
+        port, std::move(node_id), std::move(on_messages_received), server_threads));
     return *servers.back();
   }
 
@@ -941,6 +945,53 @@ TEST_F(SyncerTest, Reconnect) {
         return s2.received_versions[node_id][0] == 1;
       },
       5));
+}
+
+TEST_F(SyncerTest, ShardedServerBroadcastAndReconnect) {
+  auto &hub = MakeServer("19990", NodeID::FromRandom(), {}, {2, 2});
+  const auto hub_id = hub.syncer->GetLocalNodeID();
+  const auto first_id = NodeID::FromRandom();
+  auto second_id = NodeID::FromRandom();
+  while (hub.syncer->GetSendShard(first_id.Binary()) ==
+         hub.syncer->GetSendShard(second_id.Binary())) {
+    second_id = NodeID::FromRandom();
+  }
+  ASSERT_NE(&hub.syncer->GetReceiveContext(first_id.Binary()),
+            &hub.syncer->GetReceiveContext(second_id.Binary()));
+  auto &first = MakeServer("19991", first_id, {});
+  auto &second = MakeServer("19992", second_id, {});
+  auto connect = [&hub_id](SyncerServerTest &peer) {
+    peer.syncer->Connect(hub_id, MakeChannel("19990"));
+  };
+  auto wait_for_version = [](SyncerServerTest &peer, const NodeID &id, int64_t version) {
+    return WaitForCondition(
+        [&peer, &id, version]() {
+          const auto message =
+              peer.syncer->GetSyncMessage(id.Binary(), MessageType::RESOURCE_VIEW);
+          return message != nullptr && message->version() == version;
+        },
+        /*timeout_ms=*/5000);
+  };
+
+  connect(first);
+  first.local_versions[0] = 1;
+  ASSERT_TRUE(wait_for_version(hub, first_id, 1));
+  connect(second);
+  ASSERT_TRUE(wait_for_version(second, first_id, 1));
+
+  first.local_versions[0] = 2;
+  second.local_versions[0] = 3;
+  ASSERT_TRUE(wait_for_version(first, second_id, 3));
+  ASSERT_TRUE(wait_for_version(second, first_id, 2));
+
+  // The old stream may finish after the replacement registers. The replacement
+  // must still receive broadcasts and publish through its own receive context.
+  second.syncer->Disconnect(hub_id);
+  connect(second);
+  first.local_versions[0] = 4;
+  second.local_versions[0] = 5;
+  ASSERT_TRUE(wait_for_version(second, first_id, 4));
+  ASSERT_TRUE(wait_for_version(first, second_id, 5));
 }
 
 TEST_F(SyncerTest, Broadcast) {
@@ -1173,8 +1224,9 @@ struct FakeRaySyncerService : public ray::rpc::syncer::RaySyncer::CallbackServic
     reactor = new RayServerBidiReactor(
         context,
         io_context,
+        RayServerBidiReactor::GetNodeIDFromServerContext(context),
         node_id.Binary(),
-        message_processor,
+        [this](auto &, auto messages) { message_processor(std::move(messages)); },
         cleanup_cb,
         ray::rpc::AuthenticationTokenLoader::instance().GetToken(),
         ray::rpc::AuthenticationTokenValidator::instance(),

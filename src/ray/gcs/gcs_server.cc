@@ -776,6 +776,9 @@ void GcsServer::Stop() {
       }
     }
     rpc_server_.Shutdown();
+    if (ray_syncer_) {
+      ray_syncer_->DrainServerThreads();
+    }
     io_context_provider_.StopAllDedicatedIOContexts();
     ray_syncer_.reset();
     observability_pubsub_handler_.reset();
@@ -1099,7 +1102,10 @@ void GcsServer::InitRaySyncer(const GcsInitData &gcs_init_data) {
       RayConfig::instance().gcs_resource_broadcast_max_batch_delay_ms(),
       [this](const NodeID &node_id) {
         gcs_healthcheck_manager_->MarkNodeHealthy(node_id);
-      });
+      },
+      syncer::RaySyncerServerThreads{
+          /*receive=*/RayConfig::instance().gcs_ray_syncer_receive_threads(),
+          /*send=*/RayConfig::instance().gcs_ray_syncer_send_threads()});
   ray_syncer_->Register(
       syncer::MessageType::RESOURCE_VIEW, nullptr, gcs_resource_manager_.get());
   ray_syncer_->Register(

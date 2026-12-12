@@ -1340,6 +1340,14 @@ RAY_CONFIG(size_t, gcs_resource_broadcast_max_batch_size, 1)
 // `gcs_resource_broadcast_max_batch_size != 1`.
 RAY_CONFIG(uint64_t, gcs_resource_broadcast_max_batch_delay_ms, 0)
 
+// Number of GCS RaySyncer threads that process received updates. The first thread
+// also owns the cluster view and connections.
+RAY_CONFIG(int64_t, gcs_ray_syncer_receive_threads, 1)
+
+// Number of GCS RaySyncer threads that broadcast updates. Each stream has one
+// sending thread. Zero runs broadcasting on the cluster-view thread.
+RAY_CONFIG(int64_t, gcs_ray_syncer_send_threads, 1)
+
 // Whether to enable/disable multiple gRPC connections to improve object transfer
 // throughput.
 RAY_CONFIG(bool, experimental_object_manager_enable_multiple_connections, true)
