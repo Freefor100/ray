@@ -14,6 +14,8 @@
 
 #pragma once
 
+#include <google/protobuf/repeated_ptr_field.h>
+
 #include <functional>
 #include <memory>
 #include <optional>
@@ -92,8 +94,7 @@ class RaySyncerBidiReactorBase : public RaySyncerBidiReactor, public T {
 
     sending_buffer_[std::make_pair(message->node_id(), message->message_type())] =
         std::move(message);
-    // sending_buffer_ size can be greater than max_batch_size_ as previous message batch
-    // might be sending in progress, i.e., making sending_ = true.
+    // Updates can accumulate beyond the threshold while a write is in flight.
     if (sending_buffer_.size() >= max_batch_size_ || max_batch_delay_ms_.count() == 0) {
       // Send immediately if batch size limit is reached or delay is 0
       if (batch_timer_active_) {
@@ -192,48 +193,60 @@ class RaySyncerBidiReactorBase : public RaySyncerBidiReactor, public T {
     }
   }
 
-  void SendNext() {
-    sending_ = false;
-    StartSend();
-  }
+  // Protobuf normally owns the elements of a repeated message field. Borrow
+  // immutable heap messages for a single gRPC write, retaining their owners
+  // until the completion callback or teardown releases this batch.
+  class OutboundBatch {
+   public:
+    explicit OutboundBatch(size_t size) {
+      owners_.reserve(size);
+      batch_.mutable_messages()->Reserve(static_cast<int>(size));
+    }
+
+    OutboundBatch(const OutboundBatch &) = delete;
+    OutboundBatch &operator=(const OutboundBatch &) = delete;
+
+    ~OutboundBatch() {
+      // Detach before either the protobuf or the shared owners are destroyed.
+      batch_.mutable_messages()->UnsafeArenaExtractSubrange(
+          0, batch_.messages_size(), nullptr);
+    }
+
+    void Add(std::shared_ptr<const RaySyncMessage> message) {
+      // A heap batch cannot borrow a submessage from a different arena.
+      if (message->GetArena() != nullptr) {
+        message = std::make_shared<RaySyncMessage>(*message);
+      }
+      owners_.push_back(std::move(message));
+      auto insert = google::protobuf::UnsafeArenaAllocatedRepeatedPtrFieldBackInserter(
+          batch_.mutable_messages());
+      *insert = owners_.back().get();
+    }
+
+    const RaySyncMessageBatch &Get() const { return batch_; }
+
+   private:
+    std::vector<std::shared_ptr<const RaySyncMessage>> owners_;
+    RaySyncMessageBatch batch_;
+  };
 
   void StartSend() {
-    if (sending_ || sending_buffer_.empty()) {
+    if (in_flight_ || sending_buffer_.empty()) {
       return;
     }
 
     RAY_LOG(DEBUG) << "Start sending to " << NodeID::FromBinary(GetRemoteNodeID())
                    << ", pending messages: " << sending_buffer_.size();
 
-    // Create a new message batch
-    auto message_batch = std::make_shared<RaySyncMessageBatch>();
-
-    // Add all individual messages to the message batch
-    for (const auto &[key, message] : sending_buffer_) {
+    auto &batch = in_flight_.emplace(sending_buffer_.size());
+    for (auto &[key, message] : sending_buffer_) {
       RAY_LOG(DEBUG) << "Adding message version: " << message->version()
                      << " from node: " << NodeID::FromBinary(message->node_id())
                      << " to message batch";
-      *message_batch->add_messages() = *message;
+      batch.Add(std::move(message));
     }
-
-    RAY_LOG(DEBUG) << "Created message batch containing "
-                   << message_batch->messages_size() << " messages";
-
     sending_buffer_.clear();
-    Send(std::move(message_batch));
-    sending_ = true;
-  }
-
-  /// Sending a message to the remote node
-  ///
-  /// \param message The message batch to be sent
-  void Send(std::shared_ptr<RaySyncMessageBatch> message_batch) {
-    sending_message_batch_ = std::move(message_batch);
-
-    RAY_LOG(DEBUG) << "[BidiReactor] Sending message batch to "
-                   << NodeID::FromBinary(GetRemoteNodeID()) << "with message count "
-                   << sending_message_batch_->messages_size();
-    StartWrite(sending_message_batch_.get());
+    StartWrite(&batch.Get());
   }
 
   // Please refer to grpc callback api for the following four methods:
@@ -243,12 +256,13 @@ class RaySyncerBidiReactorBase : public RaySyncerBidiReactor, public T {
 
   void OnWriteDone(bool ok) override {
     io_context_.dispatch(
-        [this, self = self_ref_, disconnected = IsDisconnected(), ok]() {
-          if (*disconnected) {
+        [this, self = self_ref_, ok]() {
+          in_flight_.reset();
+          if (*IsDisconnected()) {
             return;
           }
           if (ok) {
-            SendNext();
+            StartSend();
           } else {
             RAY_LOG_EVERY_MS(INFO, 1000) << "Failed to send a message to node: "
                                          << NodeID::FromBinary(GetRemoteNodeID());
@@ -324,11 +338,14 @@ class RaySyncerBidiReactorBase : public RaySyncerBidiReactor, public T {
   }
 
   /// grpc requests for sending and receiving
-  std::shared_ptr<const RaySyncMessageBatch> sending_message_batch_;
+  std::optional<OutboundBatch> in_flight_;
   RaySyncMessageBatch receiving_message_batch_;
 
   // For testing
   FRIEND_TEST(RaySyncerTest, RaySyncerBidiReactorBase);
+  FRIEND_TEST(RaySyncerTest, BorrowedBatchKeepsOwnersAlive);
+  FRIEND_TEST(RaySyncerTest, BorrowedBatchCopiesArenaMessage);
+  FRIEND_TEST(RaySyncerTest, WriteCompletionReleasesBorrowedMessages);
   FRIEND_TEST(RaySyncerTest, RaySyncerBidiReactorBaseBatchSizeTriggerSend);
   FRIEND_TEST(RaySyncerTest, RaySyncerBidiReactorBaseBatchTimeoutTriggerSend);
   FRIEND_TEST(RaySyncerTest, RaySyncerBidiReactorBaseDropsMalformedMessages);
@@ -363,8 +380,6 @@ class RaySyncerBidiReactorBase : public RaySyncerBidiReactor, public T {
   absl::flat_hash_map<std::string, std::array<int64_t, kComponentArraySize>>
       node_versions_;
   absl::Mutex versions_mutex_;
-
-  bool sending_ = false;
 
   /// Messages read from the remote but not yet applied, one per (node, message type)
   /// with the newest version winning, like sending_buffer_. Filled on the gRPC thread,

@@ -13,6 +13,7 @@
 // limitations under the License.
 #include "ray/ray_syncer/ray_syncer.h"
 
+#include <google/protobuf/arena.h>
 #include <google/protobuf/util/json_util.h>
 #include <google/protobuf/util/message_differencer.h>
 #include <grpc/grpc.h>
@@ -318,6 +319,69 @@ TEST_F(RaySyncerTest, RaySyncerBidiReactorBase) {
   ASSERT_EQ(3, sync_reactor.sending_buffer_.begin()->second->version());
   ASSERT_EQ(
       3, sync_reactor.node_versions_[from_node_id.Binary()][MessageType::RESOURCE_VIEW]);
+}
+
+TEST_F(RaySyncerTest, BorrowedBatchKeepsOwnersAlive) {
+  auto msg = std::make_shared<RaySyncMessage>(
+      MakeMessage(MessageType::RESOURCE_VIEW, 8, NodeID::FromRandom()));
+  msg->set_sync_message(std::string(4096, 'x'));
+  const auto wire = msg->SerializeAsString();
+  std::weak_ptr<const RaySyncMessage> weak = msg;
+  {
+    using Batch = RaySyncerBidiReactorBase<FakeReactor>::OutboundBatch;
+    Batch first(1);
+    first.Add(msg);
+    {
+      Batch second(1);
+      second.Add(msg);
+      EXPECT_EQ(&first.Get().messages(0), &second.Get().messages(0));
+      EXPECT_EQ(&first.Get().messages(0), msg.get());
+      msg.reset();
+    }
+    ASSERT_FALSE(weak.expired());
+    EXPECT_EQ(first.Get().messages(0).SerializeAsString(), wire);
+  }
+  EXPECT_TRUE(weak.expired());
+}
+
+TEST_F(RaySyncerTest, BorrowedBatchCopiesArenaMessage) {
+  using Batch = RaySyncerBidiReactorBase<FakeReactor>::OutboundBatch;
+  Batch batch(1);
+  auto arena = std::make_shared<google::protobuf::Arena>();
+  auto *msg = google::protobuf::Arena::Create<RaySyncMessage>(arena.get());
+  *msg = MakeMessage(MessageType::RESOURCE_VIEW, 4, NodeID::FromRandom());
+  const auto wire = msg->SerializeAsString();
+  batch.Add(std::shared_ptr<const RaySyncMessage>(arena, msg));
+  EXPECT_NE(&batch.Get().messages(0), msg);
+  arena.reset();
+  EXPECT_EQ(batch.Get().messages(0).SerializeAsString(), wire);
+}
+
+TEST_F(RaySyncerTest, WriteCompletionReleasesBorrowedMessages) {
+  instrumented_io_context context;
+  FakeRaySyncerBidiReactorBase<FakeReactor> reactor(
+      context, NodeID::FromRandom().Binary(), [](auto) {}, 1, 0);
+  auto source = NodeID::FromRandom();
+  auto first = std::make_shared<RaySyncMessage>(
+      MakeMessage(MessageType::RESOURCE_VIEW, 1, source));
+  auto next = std::make_shared<RaySyncMessage>(
+      MakeMessage(MessageType::RESOURCE_VIEW, 2, source));
+  std::weak_ptr<const RaySyncMessage> first_ref = first, next_ref = next;
+  ASSERT_TRUE(reactor.PushToSendingQueue(std::move(first)));
+  ASSERT_TRUE(reactor.PushToSendingQueue(std::move(next)));
+  EXPECT_EQ(reactor.write_count, 1);
+  EXPECT_FALSE(first_ref.expired());
+  reactor.OnWriteDone(true);
+  context.run();
+  EXPECT_TRUE(first_ref.expired());
+  EXPECT_FALSE(next_ref.expired());
+  EXPECT_EQ(reactor.write_count, 2);
+
+  context.restart();
+  reactor.OnWriteDone(false);
+  context.run();
+  EXPECT_TRUE(next_ref.expired());
+  EXPECT_TRUE(*reactor.IsDisconnected());
 }
 
 // Tests that a blocked io context does not stop reads; the backlog arrives as one pass.
