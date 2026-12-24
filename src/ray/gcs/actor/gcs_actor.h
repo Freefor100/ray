@@ -137,11 +137,14 @@ class GcsActor {
                                                    .placement_group_id());
     }
 
-    // Set required resources.
-    auto resource_map =
-        GetCreationTaskSpecification().GetRequiredResources().GetResourceMap();
-    actor_table_data_.mutable_required_resources()->insert(resource_map.begin(),
-                                                           resource_map.end());
+    // The proto already has the resource names. Preserve ResourceSet's
+    // fixed-point normalization and omission of zero requirements.
+    for (const auto &[name, value] : task_spec_->required_resources()) {
+      const FixedPoint amount(value);
+      if (amount != 0) {
+        (*actor_table_data_.mutable_required_resources())[name] = amount.Double();
+      }
+    }
 
     const auto &function_descriptor = task_spec_->function_descriptor();
     switch (function_descriptor.function_descriptor_case()) {

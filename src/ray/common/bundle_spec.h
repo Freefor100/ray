@@ -15,6 +15,7 @@
 #pragma once
 
 #include <functional>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -67,29 +68,25 @@ class BundleSpecification : public MessageWrapper<rpc::Bundle> {
   /// \return The resources that will be acquired by this bundle.
   const ResourceRequest &GetRequiredResources() const;
 
-  /// Get all placement group bundle resource labels.
-  const absl::flat_hash_map<std::string, double> &GetFormattedResources() const {
-    return bundle_resource_labels_;
-  }
+  /// Format the two labels for each resource on demand. The callback gets
+  /// the original resource ID (nullopt for the synthetic bundle marker), the
+  /// formatted name and the quantity. No names are stored in the spec.
+  void ForEachFormattedResource(
+      const std::function<
+          void(std::optional<ResourceID>, const std::string &, FixedPoint)> &visit) const;
+
+  /// Materialize the string map only for callers that need that representation.
+  absl::flat_hash_map<std::string, double> GetFormattedResources() const;
 
   std::string DebugString() const;
 
  private:
   void ComputeResources();
-  void ComputeBundleResourceLabels();
 
   /// Field storing unit resources. Initialized in constructor.
   /// TODO(ekl) consider optimizing the representation of ResourceSet for fast copies
   /// instead of keeping shared pointers here.
   std::shared_ptr<ResourceRequest> unit_resource_;
-
-  /// When a bundle is assigned on a node, we'll add the following special resources on
-  /// that node:
-  /// 1) `CPU_group_${group_id}`: this is the requested resource when the actor
-  /// or task specifies placement group without bundle id.
-  /// 2) `CPU_group_${bundle_index}_${group_id}`: this is the requested resource
-  /// when the actor or task specifies placement group with bundle id.
-  absl::flat_hash_map<std::string, double> bundle_resource_labels_;
 };
 
 /// Format a placement group resource with provided parameters.

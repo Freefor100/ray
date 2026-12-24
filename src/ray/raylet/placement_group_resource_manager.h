@@ -42,6 +42,8 @@ struct BundleTransactionState {
       : state_(state), resources_(resources) {}
   CommitState state_;
   std::shared_ptr<TaskResourceInstances> resources_;
+  // Both indexed and wildcard IDs, retained until successful return.
+  ResourceRequest committed_resources_;
 };
 
 /// `PlacementGroupResourceManager` responsible for managing the resources that

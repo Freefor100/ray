@@ -54,6 +54,14 @@ TEST_F(SchedulingIDsTest, PrepopulateResourceIDTest) {
   ASSERT_NE(kCPU_ResourceLabel, scheduling::NodeID(CPU).Binary());
 }
 
+TEST_F(SchedulingIDsTest, ImplicitNamePrefix) {
+  EXPECT_FALSE(scheduling::ResourceID::CPU().IsImplicitResource());
+  EXPECT_FALSE(scheduling::ResourceID(-1).IsImplicitResource());
+  const std::string name = std::string(kImplicitResourcePrefix) + "rack-a";
+  EXPECT_TRUE(scheduling::ResourceID(name).IsImplicitResource());
+  EXPECT_FALSE(scheduling::ResourceID("custom:" + name).IsImplicitResource());
+}
+
 TEST_F(SchedulingIDsTest, UnitInstanceResourceTest) {
   RayConfig::instance().initialize(
       R"(

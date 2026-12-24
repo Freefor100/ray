@@ -22,6 +22,10 @@
 #include "gtest/gtest.h"
 
 namespace ray {
+namespace {
+using Capacities = absl::flat_hash_map<std::string, double>;
+using Demands = absl::flat_hash_map<std::string, FixedPoint>;
+}  // namespace
 class NodeResourceSetTest : public ::testing::Test {};
 
 TEST_F(NodeResourceSetTest, TestImplicitResourcePrefix) {
@@ -31,7 +35,8 @@ TEST_F(NodeResourceSetTest, TestImplicitResourcePrefix) {
 }
 
 TEST_F(NodeResourceSetTest, TestRemoveNegative) {
-  NodeResourceSet r1 = NodeResourceSet({{"CPU", -1}, {"custom1", 2}, {"custom2", -2}});
+  NodeResourceSet r1 =
+      NodeResourceSet(Capacities{{"CPU", -1}, {"custom1", 2}, {"custom2", -2}});
   r1.RemoveNegative();
   absl::flat_hash_map<std::string, double> expected = {{"custom1", 2}};
   ASSERT_EQ(r1.GetResourceMap(), expected);
@@ -65,26 +70,29 @@ TEST_F(NodeResourceSetTest, TestHas) {
 }
 
 TEST_F(NodeResourceSetTest, TestOperator) {
-  NodeResourceSet r1 = NodeResourceSet({{"CPU", 1}, {"custom1", 2}, {"custom2", 2}});
-  ResourceSet r2 = ResourceSet({{"custom1", FixedPoint(1)}, {"custom2", FixedPoint(2)}});
+  NodeResourceSet r1 =
+      NodeResourceSet(Capacities{{"CPU", 1}, {"custom1", 2}, {"custom2", 2}});
+  ResourceSet r2 =
+      ResourceSet(Demands{{"custom1", FixedPoint(1)}, {"custom2", FixedPoint(2)}});
   r1 -= r2;
-  ASSERT_EQ(r1, NodeResourceSet({{"CPU", 1}, {"custom1", 1}}));
+  ASSERT_EQ(r1, NodeResourceSet(Capacities{{"CPU", 1}, {"custom1", 1}}));
 
-  NodeResourceSet r3 = NodeResourceSet({{"CPU", 1}, {"custom1", 2}, {"custom2", 2}});
+  NodeResourceSet r3 =
+      NodeResourceSet(Capacities{{"CPU", 1}, {"custom1", 2}, {"custom2", 2}});
   ResourceSet r4 =
-      ResourceSet({{"CPU", FixedPoint(1)},
-                   {"custom1", FixedPoint(1)},
-                   {"custom3", FixedPoint(0)},
-                   {std::string(kImplicitResourcePrefix) + "a", FixedPoint(0.5)}});
-  ResourceSet r5 = ResourceSet(
-      {{"CPU", FixedPoint(1)}, {"custom1", FixedPoint(1)}, {"custom3", FixedPoint(0.5)}});
+      ResourceSet(Demands{{"CPU", FixedPoint(1)},
+                          {"custom1", FixedPoint(1)},
+                          {"custom3", FixedPoint(0)},
+                          {std::string(kImplicitResourcePrefix) + "a", FixedPoint(0.5)}});
+  ResourceSet r5 = ResourceSet(Demands{
+      {"CPU", FixedPoint(1)}, {"custom1", FixedPoint(1)}, {"custom3", FixedPoint(0.5)}});
   ASSERT_TRUE(r3 >= r4);
   ASSERT_FALSE(r3 >= r5);
 }
 
 TEST_F(NodeResourceSetTest, TestExplicitResourceIds) {
-  NodeResourceSet r1 = NodeResourceSet(
-      {{"CPU", 1}, {"custom1", 2}, {std::string(kImplicitResourcePrefix) + "a", 0.5}});
+  NodeResourceSet r1 = NodeResourceSet(Capacities{
+      {"CPU", 1}, {"custom1", 2}, {std::string(kImplicitResourcePrefix) + "a", 0.5}});
   ASSERT_EQ(r1.ExplicitResourceIds(),
             std::set<ResourceID>({ResourceID("CPU"), ResourceID("custom1")}));
 }

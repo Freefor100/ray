@@ -17,6 +17,7 @@
 #include <cctype>
 #include <fstream>
 #include <memory>
+#include <string>
 #include <unordered_set>
 #include <vector>
 
@@ -73,9 +74,8 @@ bool NewPlacementGroupResourceManager::PrepareBundle(
   auto bundle_state =
       std::make_shared<BundleTransactionState>(CommitState::PREPARED, resource_instances);
   pg_bundles_[bundle_spec.BundleId()] = bundle_state;
-  bundle_spec_map_.emplace(
-      bundle_spec.BundleId(),
-      std::make_shared<BundleSpecification>(bundle_spec.GetMessage()));
+  bundle_spec_map_.emplace(bundle_spec.BundleId(),
+                           std::make_shared<BundleSpecification>(bundle_spec));
 
   return true;
 }
@@ -131,20 +131,17 @@ void NewPlacementGroupResourceManager::CommitBundle(
 
   const auto &task_resource_instances = *bundle_state->resources_;
 
-  const auto &resources = bundle_spec.GetFormattedResources();
-  for (const auto &resource : resources) {
-    const auto &resource_name = resource.first;
-    const auto &original_resource_name = GetOriginalResourceName(resource_name);
-    if (original_resource_name != kBundle_ResourceLabel) {
-      const auto &instances =
-          task_resource_instances.Get(ResourceID(original_resource_name));
-      cluster_resource_scheduler_.GetLocalResourceManager().AddLocalResourceInstances(
-          scheduling::ResourceID{resource_name}, instances);
-    } else {
-      cluster_resource_scheduler_.GetLocalResourceManager().AddLocalResourceInstances(
-          scheduling::ResourceID{resource_name}, {resource.second});
-    }
-  }
+  auto &local = cluster_resource_scheduler_.GetLocalResourceManager();
+  bundle_spec.ForEachFormattedResource(
+      [&](std::optional<ResourceID> base, const std::string &name, FixedPoint amount) {
+        const ResourceID id(name);
+        bundle_state->committed_resources_.Set(id, amount);
+        if (!base) {
+          local.AddLocalResourceInstances(id, {amount});
+        } else {
+          local.AddLocalResourceInstances(id, task_resource_instances.Get(*base));
+        }
+      });
 }
 
 void NewPlacementGroupResourceManager::CommitBundles(
@@ -171,7 +168,7 @@ Status NewPlacementGroupResourceManager::ReturnBundle(
 
   // Substract placement group resources from resource allocator
   // `ClusterResourceScheduler`.
-  const auto &placement_group_resources = bundle_spec.GetFormattedResources();
+  const auto &placement_group_resources = bundle_state->committed_resources_;
   auto resource_instances = std::make_shared<TaskResourceInstances>();
   auto allocated =
       cluster_resource_scheduler_.GetLocalResourceManager().AllocateLocalTaskResources(
@@ -190,18 +187,17 @@ Status NewPlacementGroupResourceManager::ReturnBundle(
         original_resources);
   }
 
-  for (const auto &resource : placement_group_resources) {
-    auto resource_id = scheduling::ResourceID{resource.first};
+  for (const auto &resource_id : placement_group_resources.ResourceIds()) {
     if (cluster_resource_scheduler_.GetLocalResourceManager().IsAvailableResourceEmpty(
             resource_id)) {
-      RAY_LOG(DEBUG) << "Available bundle resource:[" << resource.first
+      RAY_LOG(DEBUG) << "Available bundle resource:[" << resource_id.Binary()
                      << "] is empty, Will delete it from local resource";
       // Delete local resource if available resource is empty when return bundle, or there
       // will be resource leak.
       cluster_resource_scheduler_.GetLocalResourceManager().DeleteLocalResource(
           resource_id);
     } else {
-      RAY_LOG(DEBUG) << "Available bundle resource:[" << resource.first
+      RAY_LOG(DEBUG) << "Available bundle resource:[" << resource_id.Binary()
                      << "] is not empty. Resources are not deleted from the local node.";
     }
   }

@@ -435,8 +435,7 @@ void ClusterLeaseManager::ScheduleOnNode(const NodeID &spillback_to,
                  << spillback_to;
 
   if (!cluster_resource_scheduler_.AllocateRemoteTaskResources(
-          scheduling::NodeID(spillback_to.Binary()),
-          lease_spec.GetRequiredResources().GetResourceMap())) {
+          scheduling::NodeID(spillback_to.Binary()), lease_spec.GetRequiredResources())) {
     RAY_LOG(DEBUG) << "Tried to allocate resources for request " << lease_spec.LeaseId()
                    << " on a remote node that are no longer available";
   }

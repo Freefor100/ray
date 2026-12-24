@@ -58,6 +58,16 @@ class ResourceRequest {
         requires_object_store_memory_(requires_object_store_memory),
         label_selector_(std::move(label_selector)) {}
 
+  /// Preserve the lease's interned IDs and fixed-point quantities. Copy the
+  /// resource set once, without rebuilding it from a string/double map.
+  static ResourceRequest FromResourceSet(const ResourceSet &resources,
+                                         bool requires_object_store_memory = false) {
+    ResourceRequest request;
+    request.resources_ = resources;
+    request.requires_object_store_memory_ = requires_object_store_memory;
+    return request;
+  }
+
   bool RequiresObjectStoreMemory() const { return requires_object_store_memory_; }
 
   const ResourceSet &GetResourceSet() const { return resources_; }

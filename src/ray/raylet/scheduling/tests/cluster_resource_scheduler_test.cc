@@ -1907,6 +1907,39 @@ TEST_F(ClusterResourceSchedulerTest, IndexedPgActorSkipsRemoteScanOnLocalHit) {
   EXPECT_TRUE(schedule(false).IsInfeasible());
 }
 
+TEST_F(ClusterResourceSchedulerTest, PlacementAndRemoteAllocationKeepDistinctShapes) {
+  const scheduling::NodeID local(node_name);
+  const scheduling::NodeID remote(NodeID::FromRandom().Binary());
+  instrumented_io_context io;
+  ClusterResourceScheduler scheduler(
+      PeriodicalRunner::Create(io),
+      local,
+      {{"CPU", 2}},
+      [](scheduling::NodeID) { return true; },
+      fake_gauge_,
+      clock_);
+  const auto pg = PlacementGroupID::Of(JobID::FromInt(8));
+  const auto key = "GPU_group_2_" + pg.Hex();
+  const auto id = ResourceID(key);
+  auto &cluster = scheduler.GetClusterResourceManager();
+  cluster.UpdateResourceCapacity(remote, id, 1);
+  rpc::LeaseSpec spec;
+  spec.set_type(rpc::TaskType::ACTOR_CREATION_TASK);
+  (*spec.mutable_required_resources())[key] = 0.25;
+  const LeaseSpecification implicit(spec);
+  EXPECT_EQ(&implicit.GetRequiredResources(), &implicit.GetRequiredPlacementResources());
+  (*spec.mutable_required_placement_resources())[key] = 1;
+  const LeaseSpecification distinct(spec);
+  EXPECT_EQ(
+      scheduler.GetBestSchedulableNode(distinct, local.Binary(), false, false).node_id,
+      remote);
+  ASSERT_TRUE(
+      scheduler.AllocateRemoteTaskResources(remote, distinct.GetRequiredResources()));
+  EXPECT_EQ(cluster.GetNodeResources(remote).GetAvailableSum(id), FixedPoint(0.75));
+  EXPECT_FALSE(scheduler.AllocateRemoteTaskResources(
+      remote, distinct.GetRequiredPlacementResources()));
+}
+
 TEST_F(ClusterResourceSchedulerTest, LabelSelectorHardNodeAffinityTest) {
   // Setup scheduler with two nodes.
   absl::flat_hash_map<ResourceID, double> node_resources_map({{ResourceID::CPU(), 1}});

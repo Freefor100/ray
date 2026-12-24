@@ -22,11 +22,15 @@
 #include "gtest/gtest.h"
 
 namespace ray {
+namespace {
+using Capacities = absl::flat_hash_map<std::string, double>;
+using Demands = absl::flat_hash_map<std::string, FixedPoint>;
+}  // namespace
 class NodeResourceInstanceSetTest : public ::testing::Test {};
 
 TEST_F(NodeResourceInstanceSetTest, TestConstructor) {
   NodeResourceInstanceSet r1 =
-      NodeResourceInstanceSet(NodeResourceSet({{"CPU", 2}, {"GPU", 2}}));
+      NodeResourceInstanceSet(NodeResourceSet(Capacities{{"CPU", 2}, {"GPU", 2}}));
   ASSERT_EQ(r1.Get(ResourceID("CPU")), std::vector<FixedPoint>({FixedPoint(2)}));
   ASSERT_EQ(r1.Get(ResourceID("GPU")),
             std::vector<FixedPoint>({FixedPoint(1), FixedPoint(1)}));
@@ -34,7 +38,7 @@ TEST_F(NodeResourceInstanceSetTest, TestConstructor) {
 
 TEST_F(NodeResourceInstanceSetTest, TestHas) {
   NodeResourceInstanceSet r1 =
-      NodeResourceInstanceSet(NodeResourceSet({{"CPU", 2}, {"GPU", 2}}));
+      NodeResourceInstanceSet(NodeResourceSet(Capacities{{"CPU", 2}, {"GPU", 2}}));
   ASSERT_TRUE(r1.Has(ResourceID("CPU")));
   ASSERT_FALSE(r1.Has(ResourceID("non-exist")));
   // Every node implicitly has implicit resources.
@@ -43,7 +47,7 @@ TEST_F(NodeResourceInstanceSetTest, TestHas) {
 
 TEST_F(NodeResourceInstanceSetTest, TestRemove) {
   NodeResourceInstanceSet r1 =
-      NodeResourceInstanceSet(NodeResourceSet({{"CPU", 2}, {"GPU", 2}}));
+      NodeResourceInstanceSet(NodeResourceSet(Capacities{{"CPU", 2}, {"GPU", 2}}));
   ASSERT_TRUE(r1.Has(ResourceID("GPU")));
   r1.Remove(ResourceID("GPU"));
   ASSERT_FALSE(r1.Has(ResourceID("GPU")));
@@ -53,7 +57,7 @@ TEST_F(NodeResourceInstanceSetTest, TestRemove) {
 
 TEST_F(NodeResourceInstanceSetTest, TestGet) {
   NodeResourceInstanceSet r1 =
-      NodeResourceInstanceSet(NodeResourceSet({{"CPU", 2}, {"GPU", 2}}));
+      NodeResourceInstanceSet(NodeResourceSet(Capacities{{"CPU", 2}, {"GPU", 2}}));
   ASSERT_EQ(r1.Get(ResourceID("CPU")), std::vector<FixedPoint>({FixedPoint(2)}));
   ASSERT_EQ(r1.Get(ResourceID(std::string(kImplicitResourcePrefix) + "a")),
             std::vector<FixedPoint>({FixedPoint(1)}));
@@ -87,11 +91,11 @@ TEST_F(NodeResourceInstanceSetTest, TestSum) {
 
 TEST_F(NodeResourceInstanceSetTest, TestOperator) {
   NodeResourceInstanceSet r1 =
-      NodeResourceInstanceSet(NodeResourceSet({{"CPU", 2}, {"GPU", 2}}));
+      NodeResourceInstanceSet(NodeResourceSet(Capacities{{"CPU", 2}, {"GPU", 2}}));
   NodeResourceInstanceSet r2 =
-      NodeResourceInstanceSet(NodeResourceSet({{"CPU", 2}, {"GPU", 2}}));
+      NodeResourceInstanceSet(NodeResourceSet(Capacities{{"CPU", 2}, {"GPU", 2}}));
   NodeResourceInstanceSet r3 =
-      NodeResourceInstanceSet(NodeResourceSet({{"CPU", 2}, {"GPU", 1}}));
+      NodeResourceInstanceSet(NodeResourceSet(Capacities{{"CPU", 2}, {"GPU", 1}}));
   ASSERT_TRUE(r1 == r2);
   ASSERT_FALSE(r1 == r3);
 }
@@ -100,8 +104,9 @@ TEST_F(NodeResourceInstanceSetTest, TestTryAllocateOneResourceWithoutPlacementGr
   // 1. Test non-unit resource
   {
     // Allocation succeed when demand is smaller than available
-    NodeResourceInstanceSet r1 = NodeResourceInstanceSet(NodeResourceSet({{"CPU", 2}}));
-    ResourceSet success_request = ResourceSet({{"CPU", FixedPoint(1)}});
+    NodeResourceInstanceSet r1 =
+        NodeResourceInstanceSet(NodeResourceSet(Capacities{{"CPU", 2}}));
+    ResourceSet success_request = ResourceSet(Demands{{"CPU", FixedPoint(1)}});
     auto allocations = r1.TryAllocate(success_request);
     ASSERT_EQ(allocations->size(), 1);
     ASSERT_EQ((*allocations)[ResourceID("CPU")],
@@ -109,14 +114,14 @@ TEST_F(NodeResourceInstanceSetTest, TestTryAllocateOneResourceWithoutPlacementGr
     ASSERT_EQ(r1.Get(ResourceID("CPU")), std::vector<FixedPoint>({FixedPoint(1)}));
 
     // Allocation failed when demand is larger than available
-    ResourceSet fail_request = ResourceSet({{"CPU", FixedPoint(2)}});
+    ResourceSet fail_request = ResourceSet(Demands{{"CPU", FixedPoint(2)}});
     allocations = r1.TryAllocate(fail_request);
     ASSERT_FALSE(allocations);
     // Make sure nothing is allocated when allocation fails.
     ASSERT_EQ(r1.Get(ResourceID("CPU")), std::vector<FixedPoint>({FixedPoint(1)}));
 
     // Allocation succeed when demand equals available
-    success_request = ResourceSet({{"CPU", FixedPoint(1)}});
+    success_request = ResourceSet(Demands{{"CPU", FixedPoint(1)}});
     allocations = r1.TryAllocate(success_request);
     ASSERT_EQ(allocations->size(), 1);
     ASSERT_EQ((*allocations)[ResourceID("CPU")],
@@ -127,8 +132,9 @@ TEST_F(NodeResourceInstanceSetTest, TestTryAllocateOneResourceWithoutPlacementGr
   // 2. Test unit resource
   {
     // Succees allocation with demand > 1
-    NodeResourceInstanceSet r2 = NodeResourceInstanceSet(NodeResourceSet({{"GPU", 4}}));
-    ResourceSet success_request = ResourceSet({{"GPU", FixedPoint(2)}});
+    NodeResourceInstanceSet r2 =
+        NodeResourceInstanceSet(NodeResourceSet(Capacities{{"GPU", 4}}));
+    ResourceSet success_request = ResourceSet(Demands{{"GPU", FixedPoint(2)}});
     auto allocations = r2.TryAllocate(success_request);
     ASSERT_EQ(allocations->size(), 1);
     ASSERT_EQ((*allocations)[ResourceID("GPU")],
@@ -139,7 +145,7 @@ TEST_F(NodeResourceInstanceSetTest, TestTryAllocateOneResourceWithoutPlacementGr
                   {FixedPoint(0), FixedPoint(0), FixedPoint(1), FixedPoint(1)}));
 
     // Failed allocation when demand > available
-    ResourceSet fail_request = ResourceSet({{"GPU", FixedPoint(3)}});
+    ResourceSet fail_request = ResourceSet(Demands{{"GPU", FixedPoint(3)}});
     allocations = r2.TryAllocate(fail_request);
     ASSERT_FALSE(allocations);
     // Make sure nothing is allocated when allocation fails.
@@ -149,7 +155,7 @@ TEST_F(NodeResourceInstanceSetTest, TestTryAllocateOneResourceWithoutPlacementGr
 
     // Success allocation with fractional demand
     // Should be allocated with best fit
-    success_request = ResourceSet({{"GPU", FixedPoint(0.4)}});
+    success_request = ResourceSet(Demands{{"GPU", FixedPoint(0.4)}});
     allocations = r2.TryAllocate(success_request);
     ASSERT_EQ(allocations->size(), 1);
     ASSERT_EQ((*allocations)[ResourceID("GPU")],
@@ -159,7 +165,7 @@ TEST_F(NodeResourceInstanceSetTest, TestTryAllocateOneResourceWithoutPlacementGr
               std::vector<FixedPoint>(
                   {FixedPoint(0), FixedPoint(0), FixedPoint(0.6), FixedPoint(1)}));
 
-    success_request = ResourceSet({{"GPU", FixedPoint(0.7)}});
+    success_request = ResourceSet(Demands{{"GPU", FixedPoint(0.7)}});
     allocations = r2.TryAllocate(success_request);
     ASSERT_EQ(allocations->size(), 1);
     ASSERT_EQ((*allocations)[ResourceID("GPU")],
@@ -169,7 +175,7 @@ TEST_F(NodeResourceInstanceSetTest, TestTryAllocateOneResourceWithoutPlacementGr
               std::vector<FixedPoint>(
                   {FixedPoint(0), FixedPoint(0), FixedPoint(0.6), FixedPoint(0.3)}));
 
-    success_request = ResourceSet({{"GPU", FixedPoint(0.3)}});
+    success_request = ResourceSet(Demands{{"GPU", FixedPoint(0.3)}});
     allocations = r2.TryAllocate(success_request);
     ASSERT_EQ(allocations->size(), 1);
     ASSERT_EQ((*allocations)[ResourceID("GPU")],
@@ -184,8 +190,8 @@ TEST_F(NodeResourceInstanceSetTest, TestTryAllocateOneResourceWithoutPlacementGr
   {
     NodeResourceInstanceSet r3 = NodeResourceInstanceSet(
         NodeResourceSet(absl::flat_hash_map<std::string, double>{}));
-    ResourceSet success_request =
-        ResourceSet({{std::string(kImplicitResourcePrefix) + "a", FixedPoint(0.3)}});
+    ResourceSet success_request = ResourceSet(
+        Demands{{std::string(kImplicitResourcePrefix) + "a", FixedPoint(0.3)}});
     auto allocations = r3.TryAllocate(success_request);
     ASSERT_EQ(allocations->size(), 1);
     ASSERT_EQ((*allocations)[ResourceID(std::string(kImplicitResourcePrefix) + "a")],
@@ -198,22 +204,22 @@ TEST_F(NodeResourceInstanceSetTest, TestTryAllocateOneResourceWithoutPlacementGr
 TEST_F(NodeResourceInstanceSetTest, TestTryAllocateMultipleResourcesWithoutPg) {
   // Case 1: Partial failure will not allocate anything
   NodeResourceInstanceSet r1 =
-      NodeResourceInstanceSet(NodeResourceSet({{"CPU", 2}, {"GPU", 2}}));
+      NodeResourceInstanceSet(NodeResourceSet(Capacities{{"CPU", 2}, {"GPU", 2}}));
   NodeResourceInstanceSet r2 =
-      NodeResourceInstanceSet(NodeResourceSet({{"CPU", 2}, {"GPU", 2}}));
+      NodeResourceInstanceSet(NodeResourceSet(Capacities{{"CPU", 2}, {"GPU", 2}}));
   ResourceSet fail_request =
-      ResourceSet({{"CPU", FixedPoint(1)},
-                   {"GPU", FixedPoint(3)},
-                   {std::string(kImplicitResourcePrefix) + "a", FixedPoint(0.3)}});
+      ResourceSet(Demands{{"CPU", FixedPoint(1)},
+                          {"GPU", FixedPoint(3)},
+                          {std::string(kImplicitResourcePrefix) + "a", FixedPoint(0.3)}});
   auto allocations = r1.TryAllocate(fail_request);
   ASSERT_FALSE(allocations);
   ASSERT_TRUE(r1 == r2);
 
   // Case 2: All success, will allocate all the resources
   ResourceSet success_request =
-      ResourceSet({{"CPU", FixedPoint(1)},
-                   {"GPU", FixedPoint(1)},
-                   {std::string(kImplicitResourcePrefix) + "a", FixedPoint(0.3)}});
+      ResourceSet(Demands{{"CPU", FixedPoint(1)},
+                          {"GPU", FixedPoint(1)},
+                          {std::string(kImplicitResourcePrefix) + "a", FixedPoint(0.3)}});
   allocations = r1.TryAllocate(success_request);
   ASSERT_EQ(allocations->size(), 3);
   ASSERT_EQ((*allocations)[ResourceID("CPU")], std::vector<FixedPoint>({FixedPoint(1)}));
@@ -980,8 +986,8 @@ TEST_F(NodeResourceInstanceSetTest, TestSubtract) {
 
 TEST_F(NodeResourceInstanceSetTest, TestToNodeResourceSet) {
   NodeResourceInstanceSet r1 =
-      NodeResourceInstanceSet(NodeResourceSet({{"CPU", 2}, {"GPU", 2}}));
-  ASSERT_EQ(r1.ToNodeResourceSet(), NodeResourceSet({{"CPU", 2}, {"GPU", 2}}));
+      NodeResourceInstanceSet(NodeResourceSet(Capacities{{"CPU", 2}, {"GPU", 2}}));
+  ASSERT_EQ(r1.ToNodeResourceSet(), NodeResourceSet(Capacities{{"CPU", 2}, {"GPU", 2}}));
 }
 
 }  // namespace ray

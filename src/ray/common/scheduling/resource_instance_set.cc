@@ -49,6 +49,9 @@ bool NodeResourceInstanceSet::Has(ResourceID resource_id) const {
 void NodeResourceInstanceSet::Remove(ResourceID resource_id) {
   resources_.erase(resource_id);
 
+  if (resource_id.IsPredefinedResource()) {
+    return;
+  }
   // Remove from the pg_indexed_resources_ as well
   auto data = ParsePgFormattedResource(resource_id.Binary(),
                                        /*for_wildcard_resource=*/false,
@@ -99,7 +102,7 @@ NodeResourceInstanceSet &NodeResourceInstanceSet::Set(ResourceID resource_id,
     const bool is_new_key =
         resources_.insert_or_assign(resource_id, std::move(instances)).second;
 
-    if (is_new_key) {
+    if (is_new_key && !resource_id.IsPredefinedResource()) {
       // Popluate the pg_indexed_resources_map_
       // TODO(myan): The parsing of the resource_id String can be costly. The current
       // benchmark shows no observable impact for now. But in the future, ideas of
@@ -185,9 +188,11 @@ NodeResourceInstanceSet::TryAllocate(const ResourceSet &resource_demands) {
       pg_resource_map;
 
   for (const auto &[resource_id, demand] : resource_demands.Resources()) {
-    auto data = ParsePgFormattedResource(resource_id.Binary(),
-                                         /*for_wildcard_resource*/ true,
-                                         /*for_indexed_resource*/ true);
+    auto data = resource_id.IsPredefinedResource()
+                    ? std::nullopt
+                    : ParsePgFormattedResource(resource_id.Binary(),
+                                               /*for_wildcard_resource*/ true,
+                                               /*for_indexed_resource*/ true);
 
     if (data) {
       // Aggregate based on resource type

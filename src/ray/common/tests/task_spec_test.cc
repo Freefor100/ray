@@ -188,6 +188,19 @@ TEST(TaskSpecTest, TestActorSchedulingClass) {
   ASSERT_EQ(regular_task.GetSchedulingClass(), actor_task.GetSchedulingClass());
 }
 
+TEST(TaskSpecTest, OmittedPlacementUsesExecutionShape) {
+  rpc::TaskSpec task;
+  task.set_type(rpc::TaskType::NORMAL_TASK);
+  (*task.mutable_required_resources())["GPU"] = 0.25;
+  const TaskSpecification same(task);
+  EXPECT_EQ(&same.GetRequiredResources(), &same.GetRequiredPlacementResources());
+  (*task.mutable_required_placement_resources())["CPU"] = 1;
+  const TaskSpecification different(task);
+  EXPECT_EQ(different.GetRequiredResources().Get(ResourceID::GPU()), FixedPoint(0.25));
+  EXPECT_EQ(different.GetRequiredPlacementResources().Get(ResourceID::CPU()), 1);
+  EXPECT_FALSE(different.GetRequiredPlacementResources().Has(ResourceID::GPU()));
+}
+
 TEST(TaskSpecTest, TestTaskSpecification) {
   rpc::SchedulingStrategy scheduling_strategy;
   NodeID node_id = NodeID::FromRandom();

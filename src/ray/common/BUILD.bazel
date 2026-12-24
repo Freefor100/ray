@@ -236,6 +236,7 @@ ray_cc_library(
         "//src/ray/common/scheduling:scheduling_ids",
         "//src/ray/protobuf:common_cc_proto",
         "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/strings",
         "@com_google_protobuf//:protobuf",
     ],
 )

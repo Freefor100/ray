@@ -298,16 +298,11 @@ void LeaseSpecification::ComputeResources() {
         std::make_shared<ResourceSet>(MapFromProtobuf(required_resources));
   }
 
-  auto &required_placement_resources = message_->required_placement_resources().empty()
-                                           ? required_resources
-                                           : message_->required_placement_resources();
-
-  if (required_placement_resources.empty()) {
-    required_placement_resources_ = ResourceSet::Nil();
-  } else {
-    required_placement_resources_ =
-        std::make_shared<ResourceSet>(MapFromProtobuf(required_placement_resources));
-  }
+  // Both sets are immutable. An omitted placement shape means the execution shape.
+  const auto &placement = message_->required_placement_resources();
+  required_placement_resources_ =
+      placement.empty() ? required_resources_
+                        : std::make_shared<ResourceSet>(MapFromProtobuf(placement));
 
   // Set LabelSelector required for scheduling if specified. Parses string map
   // from proto to LabelSelector data type.

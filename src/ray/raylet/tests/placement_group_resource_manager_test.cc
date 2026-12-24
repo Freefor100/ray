@@ -142,6 +142,60 @@ TEST_F(NewPlacementGroupResourceManagerTest,
             "");
 }
 
+TEST_F(NewPlacementGroupResourceManagerTest, OnDemandLabelsPreserveTheBaseAndQuantity) {
+  const auto pg = PlacementGroupID::Of(JobID::FromInt(7));
+  const auto spec = GenBundleCreation(pg, 123, {{"CPU", 1}, {"fabric_group_x", 0.25}});
+  const auto copy = spec;
+  EXPECT_EQ(copy.GetRequiredResources().Get(ResourceID("fabric_group_x")),
+            FixedPoint(0.25));
+  const auto labels = copy.GetFormattedResources();
+  ASSERT_EQ(labels.size(), 6u);
+  EXPECT_EQ(labels.at("CPU_group_" + pg.Hex()), 1);
+  EXPECT_EQ(labels.at("fabric_group_x_group_123_" + pg.Hex()), 0.25);
+  EXPECT_EQ(labels.at("bundle_group_123_" + pg.Hex()), 1000);
+  EXPECT_EQ(labels, spec.GetFormattedResources());
+  int markers = 0;
+  spec.ForEachFormattedResource(
+      [&](std::optional<ResourceID> base, const std::string &name, FixedPoint quantity) {
+        EXPECT_EQ(quantity.Double(), labels.at(name));
+        if (base) {
+          EXPECT_EQ(GetOriginalResourceName(name), base->Binary());
+        } else {
+          ++markers;
+          EXPECT_EQ(quantity, 1000);
+        }
+      });
+  EXPECT_EQ(markers, 2);
+}
+
+TEST_F(NewPlacementGroupResourceManagerTest, CommittedIdsSurviveFailedReturnAndRetry) {
+  const auto pg = PlacementGroupID::Of(JobID::FromInt(8));
+  absl::flat_hash_map<std::string, double> resources = {{"GPU", 2}, {"fabric", 1}};
+  InitLocalAvailableResource(resources);
+  auto &manager = *new_placement_group_resource_manager_;
+  auto &local = cluster_resource_scheduler_->GetLocalResourceManager();
+  auto prepare = GenBundleSpecifications(pg, {{"GPU", 1}, {"fabric", 0.5}}, 2);
+  ASSERT_TRUE(manager.PrepareBundles(prepare));
+  // As with two separate RPCs, the commit specs have a different lifetime.
+  manager.CommitBundles(GenBundleSpecifications(pg, {{"GPU", 1}, {"fabric", 0.5}}, 2));
+  manager.CommitBundles(prepare);
+  const auto wildcard = ResourceID("GPU_group_" + pg.Hex());
+  const auto indexed = ResourceID("GPU_group_1_" + pg.Hex());
+  auto held = std::make_shared<TaskResourceInstances>();
+  const auto demand = AddPlacementGroupConstraint({{"GPU", 0.5}}, pg, 1);
+  ASSERT_TRUE(local.AllocateLocalTaskResources(
+      absl::flat_hash_map<std::string, double>(demand.begin(), demand.end()), held));
+  EXPECT_TRUE(manager.ReturnBundle(*prepare[0]).IsInvalid());
+  local.ReleaseWorkerResources(held);
+  ASSERT_TRUE(manager.ReturnBundle(*prepare[0]).ok());
+  EXPECT_FALSE(local.ResourcesExist(indexed));
+  EXPECT_TRUE(local.ResourcesExist(wildcard));
+  ASSERT_TRUE(manager.ReturnBundle(*prepare[1]).ok());
+  EXPECT_FALSE(local.ResourcesExist(wildcard));
+  EXPECT_EQ(local.GetLocalResources().available.Sum(ResourceID::GPU()), 2);
+  EXPECT_EQ(local.GetLocalResources().available.Sum(ResourceID("fabric")), 1);
+}
+
 TEST_F(NewPlacementGroupResourceManagerTest, TestParsePgResources) {
   /// Test indexed resources
   ASSERT_EQ(ParsePgFormattedResource(

@@ -267,68 +267,46 @@ NodeSchedulingResult ClusterResourceScheduler::GetBestSchedulableNode(
     const std::string &preferred_node_id,
     bool exclude_local_node,
     bool requires_object_store_memory) {
-  // An indexed PG actor can only run where its bundle is reserved. Check a
-  // local hit with the lease's resource IDs before building fallback selectors
-  // or converting the PG resources to names for a cluster-wide search.
+  // Build the shape once. A fallback only changes its label selector.
   const auto &strategy = lease_spec.GetSchedulingStrategy();
+  auto request = ResourceRequest::FromResourceSet(
+      lease_spec.GetRequiredPlacementResources(), requires_object_store_memory);
+  request.SetLabelSelector(lease_spec.GetLabelSelector());
   if (!exclude_local_node && strategy.has_placement_group_scheduling_strategy() &&
       lease_spec.IsActorCreationTask() &&
       strategy.placement_group_scheduling_strategy().placement_group_bundle_index() >=
-          0) {
-    const ResourceRequest request(lease_spec.GetRequiredPlacementResources().Resources(),
-                                  requires_object_store_memory,
-                                  lease_spec.GetLabelSelector());
-    if (IsSchedulable(request, local_node_id_)) {
-      return NodeSchedulingResult::Scheduled(local_node_id_);
-    }
+          0 &&
+      IsSchedulable(request, local_node_id_)) {
+    return NodeSchedulingResult::Scheduled(local_node_id_);
   }
 
-  // Construct list of references to all LabelSelectors, from both the `label_selector`
-  // and `fallback_strategy` arguments.
-  std::vector<std::reference_wrapper<const LabelSelector>> label_selectors;
-  label_selectors.push_back(std::cref(lease_spec.GetLabelSelector()));
-  const auto &fallback_strategy = lease_spec.GetFallbackStrategy();
-  for (const auto &fallback : fallback_strategy) {
-    label_selectors.push_back(std::cref(fallback.label_selector));
-  }
-
+  const bool prefer_local =
+      !preferred_node_id.empty() && preferred_node_id == local_node_id_.Binary();
+  const auto &fallback = lease_spec.GetFallbackStrategy();
   scheduling::NodeID highest_priority_unavailable_node = scheduling::NodeID::Nil();
   const LabelSelector *highest_priority_unavailable_label_selector = nullptr;
   bool any_selector_is_feasible = false;
 
-  // Try each label selector in order until a node is found.
-  for (const auto &selector_ref : label_selectors) {
-    const auto &label_selector = selector_ref.get();
-
-    // If the local node is available, we should directly return it instead of
-    // going through the full hybrid policy since we don't want spillback.
-    if (preferred_node_id == local_node_id_.Binary() && !exclude_local_node &&
-        IsSchedulableOnNode(local_node_id_,
-                            lease_spec.GetRequiredPlacementResources().GetResourceMap(),
-                            label_selector,
-                            requires_object_store_memory)) {
+  // Try the primary selector, then each fallback in priority order.
+  for (size_t i = 0; i <= fallback.size(); ++i) {
+    const auto &label_selector =
+        i == 0 ? lease_spec.GetLabelSelector() : fallback[i - 1].label_selector;
+    if (i != 0) {
+      request.SetLabelSelector(label_selector);
+    }
+    if (prefer_local && !exclude_local_node && IsSchedulable(request, local_node_id_)) {
       return NodeSchedulingResult::Scheduled(local_node_id_);
     }
 
-    // Find the best feasible node.
-    const auto result = GetBestSchedulableNode(
-        lease_spec.GetRequiredPlacementResources().GetResourceMap(),
-        label_selector,
-        strategy,
-        requires_object_store_memory,
-        lease_spec.IsActorCreationTask(),
-        exclude_local_node,
-        preferred_node_id);
-
+    const auto result = GetBestSchedulableNode(request,
+                                               strategy,
+                                               lease_spec.IsActorCreationTask(),
+                                               exclude_local_node,
+                                               preferred_node_id);
     if (result.IsScheduled()) {
-      // A feasible node was found.
       any_selector_is_feasible = true;
       const auto best_feasible_node = result.node_id;
-      if (IsSchedulableOnNode(best_feasible_node,
-                              lease_spec.GetRequiredPlacementResources().GetResourceMap(),
-                              label_selector,
-                              requires_object_store_memory)) {
-        // The node is feasible and available, directly return it.
+      if (IsSchedulable(request, best_feasible_node)) {
         return result;
       }
 
@@ -353,18 +331,13 @@ NodeSchedulingResult ClusterResourceScheduler::GetBestSchedulableNode(
 
   // If the all best nodes found are not available but the local node is feasible,
   // wait on the local node.
-  if ((preferred_node_id == local_node_id_.Binary()) && NodeAvailable(local_node_id_)) {
-    auto resource_request = ResourceMapToResourceRequest(
-        lease_spec.GetRequiredPlacementResources().GetResourceMap(),
-        requires_object_store_memory);
-
+  if (prefer_local && NodeAvailable(local_node_id_)) {
     // Use the label selector from the highest-priority fallback that was feasible.
     // There must be at least one feasible node and selector.
     RAY_CHECK(highest_priority_unavailable_label_selector != nullptr);
-    resource_request.SetLabelSelector(*highest_priority_unavailable_label_selector);
+    request.SetLabelSelector(*highest_priority_unavailable_label_selector);
 
-    if (cluster_resource_manager_->HasFeasibleResources(local_node_id_,
-                                                        resource_request)) {
+    if (cluster_resource_manager_->HasFeasibleResources(local_node_id_, request)) {
       return NodeSchedulingResult::Scheduled(local_node_id_);
     }
   }

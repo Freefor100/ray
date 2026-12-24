@@ -116,6 +116,13 @@ class ClusterResourceScheduler {
       scheduling::NodeID node_id,
       const absl::flat_hash_map<std::string, double> &resource_request);
 
+  /// Reserve a lease's already decoded execution resources remotely.
+  bool AllocateRemoteTaskResources(scheduling::NodeID node_id,
+                                   const ResourceSet &resources) {
+    return SubtractRemoteNodeAvailableResources(
+        node_id, ResourceRequest::FromResourceSet(resources));
+  }
+
   /// Return human-readable string for this scheduler state.
   std::string DebugString() const;
 

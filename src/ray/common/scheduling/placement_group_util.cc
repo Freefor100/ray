@@ -22,16 +22,15 @@
 namespace ray {
 
 bool IsCPUOrPlacementGroupCPUResource(ResourceID resource_id) {
-  // Check whether the resource is CPU resource or CPU resource inside PG.
-  if (resource_id == ResourceID::CPU()) {
-    return true;
+  if (resource_id.IsPredefinedResource()) {
+    return resource_id == ResourceID::CPU();
   }
 
   auto possible_pg_resource = ParsePgFormattedResource(resource_id.Binary(),
                                                        /*for_wildcard_resource*/ true,
                                                        /*for_indexed_resource*/ true);
   if (possible_pg_resource.has_value() &&
-      possible_pg_resource->original_resource == ResourceID::CPU().Binary()) {
+      possible_pg_resource->original_resource == kCPU_ResourceLabel) {
     return true;
   }
 

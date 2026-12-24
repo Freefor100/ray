@@ -91,10 +91,8 @@ void LocalLeaseManager::QueueAndScheduleLease(std::shared_ptr<internal::Work> wo
   // locally.
   RAY_CHECK(cluster_resource_scheduler_.GetClusterResourceManager().HasFeasibleResources(
       self_scheduling_node_id_,
-      ResourceMapToResourceRequest(work->lease_.GetLeaseSpecification()
-                                       .GetRequiredPlacementResources()
-                                       .GetResourceMap(),
-                                   /*requires_object_store_memory=*/false)))
+      ResourceRequest::FromResourceSet(
+          work->lease_.GetLeaseSpecification().GetRequiredPlacementResources())))
       << work->lease_.GetLeaseSpecification().DebugString() << " "
       << cluster_resource_scheduler_.GetClusterResourceManager()
              .GetNodeResources(self_scheduling_node_id_)
@@ -367,8 +365,9 @@ void LocalLeaseManager::GrantScheduledLeasesToWorkers() {
       bool schedulable =
           !cluster_resource_scheduler_.GetLocalResourceManager().IsLocalNodeDraining() &&
           cluster_resource_scheduler_.GetLocalResourceManager()
-              .AllocateLocalTaskResources(spec.GetRequiredResources().GetResourceMap(),
-                                          allocated_instances);
+              .AllocateLocalTaskResources(
+                  ResourceRequest::FromResourceSet(spec.GetRequiredResources()),
+                  allocated_instances);
       if (!schedulable) {
         ReleaseLeaseArgs(lease_id);
         // The local node currently does not have the resources to grant the lease, so we
@@ -569,14 +568,11 @@ bool LocalLeaseManager::PoppedWorkerHandler(
   bool granted = false;
 
   if (!canceled) {
-    const auto &required_resource =
-        lease.GetLeaseSpecification().GetRequiredResources().GetResourceMap();
-    for (auto &entry : required_resource) {
-      // This is to make sure PG resource is not deleted during popping worker
-      // unless the lease request is cancelled.
-      RAY_CHECK(cluster_resource_scheduler_.GetLocalResourceManager().ResourcesExist(
-          scheduling::ResourceID(entry.first)))
-          << entry.first;
+    for (const auto &id :
+         lease.GetLeaseSpecification().GetRequiredResources().ResourceIds()) {
+      // A PG may be removed while PopWorker is outstanding only if cancelled.
+      RAY_CHECK(cluster_resource_scheduler_.GetLocalResourceManager().ResourcesExist(id))
+          << id;
     }
   }
 
@@ -716,8 +712,7 @@ void LocalLeaseManager::Spillback(const NodeID &spillback_to,
                  << spillback_to;
 
   if (!cluster_resource_scheduler_.AllocateRemoteTaskResources(
-          scheduling::NodeID(spillback_to.Binary()),
-          lease_spec.GetRequiredResources().GetResourceMap())) {
+          scheduling::NodeID(spillback_to.Binary()), lease_spec.GetRequiredResources())) {
     RAY_LOG(DEBUG) << "Tried to allocate resources for request " << lease_spec.LeaseId()
                    << " on a remote node that are no longer available";
   }

@@ -14,6 +14,7 @@
 
 #include "ray/common/bundle_spec.h"
 
+#include "absl/strings/str_cat.h"
 #include "ray/common/scheduling/label_selector.h"
 #include "ray/common/scheduling/placement_group_util.h"
 #include "ray/common/scheduling/scheduling_ids.h"
@@ -36,34 +37,37 @@ void BundleSpecification::ComputeResources() {
     // Parses string map from proto to LabelSelector data type.
     unit_resource_->SetLabelSelector(LabelSelector(message_->label_selector()));
   }
-
-  // Generate placement group bundle labels.
-  ComputeBundleResourceLabels();
 }
 
-void BundleSpecification::ComputeBundleResourceLabels() {
-  RAY_CHECK(unit_resource_);
-
-  for (auto &resource_id : unit_resource_->ResourceIds()) {
-    auto resource_name = resource_id.Binary();
-    auto resource_value = unit_resource_->Get(resource_id);
-
-    /// With bundle index (e.g., CPU_group_i_zzz).
-    const std::string &resource_label =
-        FormatPlacementGroupResource(resource_name, PlacementGroupId(), Index());
-    bundle_resource_labels_[resource_label] = resource_value.Double();
-
-    /// Without bundle index (e.g., CPU_group_zzz).
-    const std::string &wildcard_label =
-        FormatPlacementGroupResource(resource_name, PlacementGroupId(), -1);
-    bundle_resource_labels_[wildcard_label] = resource_value.Double();
+void BundleSpecification::ForEachFormattedResource(
+    const std::function<void(std::optional<ResourceID>, const std::string &, FixedPoint)>
+        &visit) const {
+  const auto group = PlacementGroupId().Hex();
+  const auto index = Index();
+  auto emit =
+      [&](std::optional<ResourceID> base, const std::string &name, FixedPoint amount) {
+        visit(base, FormatPlacementGroupResource(name, group, index), amount);
+        visit(base, FormatPlacementGroupResource(name, group, -1), amount);
+      };
+  for (const auto &[id, amount] : unit_resource_->GetResourceSet().Resources()) {
+    const auto name = id.Binary();
+    // The synthetic marker has always taken precedence over a user key
+    // with this reserved name.
+    if (name != kBundle_ResourceLabel) {
+      emit(id, name, amount);
+    }
   }
-  auto bundle_label =
-      FormatPlacementGroupResource(kBundle_ResourceLabel, PlacementGroupId(), -1);
-  auto index_bundle_label =
-      FormatPlacementGroupResource(kBundle_ResourceLabel, PlacementGroupId(), Index());
-  bundle_resource_labels_[index_bundle_label] = bundle_resource_labels_[bundle_label] =
-      1000;
+  emit(std::nullopt, kBundle_ResourceLabel, FixedPoint(1000));
+}
+
+absl::flat_hash_map<std::string, double> BundleSpecification::GetFormattedResources()
+    const {
+  absl::flat_hash_map<std::string, double> result;
+  ForEachFormattedResource(
+      [&](std::optional<ResourceID>, const std::string &name, FixedPoint amount) {
+        result.emplace(name, amount.Double());
+      });
+  return result;
 }
 
 const ResourceRequest &BundleSpecification::GetRequiredResources() const {
@@ -105,18 +109,16 @@ std::string BundleSpecification::DebugString() const {
 std::string FormatPlacementGroupResource(const std::string &original_resource_name,
                                          const std::string &group_id_hex,
                                          int64_t bundle_index) {
-  std::stringstream os;
-  if (bundle_index >= 0) {
-    os << original_resource_name << kGroupKeyword << std::to_string(bundle_index) << "_"
-       << group_id_hex;
-  } else {
-    RAY_CHECK(bundle_index == -1) << "Invalid index " << bundle_index;
-    os << original_resource_name << kGroupKeyword << group_id_hex;
-  }
-  std::string result = os.str();
-  RAY_DCHECK(GetOriginalResourceName(result) == original_resource_name)
-      << "Generated: " << GetOriginalResourceName(result)
-      << " Original: " << original_resource_name;
+  RAY_CHECK_GE(bundle_index, -1);
+  auto result =
+      bundle_index < 0
+          ? absl::StrCat(original_resource_name, kGroupKeyword, group_id_hex)
+          : absl::StrCat(
+                original_resource_name, kGroupKeyword, bundle_index, "_", group_id_hex);
+#ifndef NDEBUG
+  // RAY_DCHECK evaluates its predicate even in optimized builds.
+  RAY_CHECK_EQ(GetOriginalResourceName(result), original_resource_name);
+#endif
   return result;
 }
 
@@ -166,14 +168,12 @@ std::unordered_map<std::string, double> AddPlacementGroupConstraint(
   std::unordered_map<std::string, double> new_resources;
   RAY_CHECK((bundle_index == -1 || bundle_index >= 0))
       << "Invalid bundle index " << bundle_index;
-  for (auto iter = resources.begin(); iter != resources.end(); iter++) {
-    auto wildcard_name =
-        FormatPlacementGroupResource(iter->first, placement_group_id, -1);
-    new_resources[wildcard_name] = iter->second;
+  const auto group = placement_group_id.Hex();
+  new_resources.reserve((resources.size() + 1) * (bundle_index >= 0 ? 2 : 1));
+  for (const auto &[name, amount] : resources) {
+    new_resources[FormatPlacementGroupResource(name, group, -1)] = amount;
     if (bundle_index >= 0) {
-      auto index_name =
-          FormatPlacementGroupResource(iter->first, placement_group_id, bundle_index);
-      new_resources[index_name] = iter->second;
+      new_resources[FormatPlacementGroupResource(name, group, bundle_index)] = amount;
     }
   }
 
@@ -181,13 +181,10 @@ std::unordered_map<std::string, double> AddPlacementGroupConstraint(
   // keyword bundle_group_[pg_id].
   // Always include bundle resource wildcard resources, so that
   // even when the task doesn't require any resource, it can use the placement group.
-  auto bundle_key =
-      FormatPlacementGroupResource(kBundle_ResourceLabel, placement_group_id, -1);
-  new_resources[bundle_key] = 0.001;
+  new_resources[FormatPlacementGroupResource(kBundle_ResourceLabel, group, -1)] = 0.001;
   if (bundle_index >= 0) {
-    auto bundle_key_with_index = FormatPlacementGroupResource(
-        kBundle_ResourceLabel, placement_group_id, bundle_index);
-    new_resources[bundle_key_with_index] = 0.001;
+    new_resources[FormatPlacementGroupResource(
+        kBundle_ResourceLabel, group, bundle_index)] = 0.001;
   }
   return new_resources;
 }

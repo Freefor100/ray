@@ -21,6 +21,7 @@
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/strings/match.h"
+#include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "ray/common/constants.h"
 
@@ -58,6 +59,13 @@ class StringIdMap {
   /// \param Integre ID.
   /// \return The string ID associated with the given integer ID.
   std::string Get(uint64_t id) const;
+
+  /// Check a name in place without copying a potentially long resource label.
+  bool HasPrefix(int64_t id, absl::string_view prefix) const {
+    absl::ReaderMutexLock lock(&mutex_);
+    const auto it = int_to_string_.find(id);
+    return it != int_to_string_.end() && absl::StartsWith(it->second, prefix);
+  }
 
   /// Insert a string ID and get the associated integer ID.
   ///
@@ -168,7 +176,7 @@ class ResourceID : public BaseSchedulingID<SchedulingIDTag::Resource> {
   }
 
   bool IsImplicitResource() const {
-    return !IsPredefinedResource() && absl::StartsWith(Binary(), kImplicitResourcePrefix);
+    return !IsPredefinedResource() && GetMap().HasPrefix(id_, kImplicitResourcePrefix);
   }
 
   /// Resource ID of CPU.
