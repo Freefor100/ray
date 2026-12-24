@@ -578,11 +578,16 @@ TEST_F(GcsPlacementGroupSchedulerTest, DestroyPlacementGroup) {
       }});
   ASSERT_TRUE(raylet_clients_[0]->GrantPrepareBundleResources());
   WaitPendingDone(raylet_clients_[0]->commit_callbacks, 1);
+  const BundleID bundle_id{placement_group->GetPlacementGroupID(), 0};
+  EXPECT_FALSE(scheduler_->GetCommittedBundleLocation(bundle_id).has_value());
   ASSERT_TRUE(raylet_clients_[0]->GrantCommitBundleResources());
   WaitPlacementGroupPendingDone(0, GcsPlacementGroupStatus::FAILURE);
   WaitPlacementGroupPendingDone(1, GcsPlacementGroupStatus::SUCCESS);
   const auto &placement_group_id = placement_group->GetPlacementGroupID();
+  EXPECT_EQ(scheduler_->GetCommittedBundleLocation(bundle_id),
+            NodeID::FromBinary(node->node_id()));
   scheduler_->DestroyPlacementGroupBundleResourcesIfExists(placement_group_id);
+  EXPECT_FALSE(scheduler_->GetCommittedBundleLocation(bundle_id).has_value());
   // Both bundles land on the same node, so GCS sends a single batched Cancel
   // RPC carrying both bundle specs.
   ASSERT_TRUE(raylet_clients_[0]->GrantRemovePlacementGroupBundles());

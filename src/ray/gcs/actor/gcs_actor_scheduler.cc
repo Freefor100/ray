@@ -36,7 +36,8 @@ GcsActorScheduler::GcsActorScheduler(
     rpc::RayletClientPool &raylet_client_pool,
     rpc::CoreWorkerClientPool &worker_client_pool,
     ray::observability::MetricInterface &scheduler_placement_time_ms_histogram,
-    ClockInterface &clock)
+    ClockInterface &clock,
+    BundleLocationLookup get_bundle_location)
     : io_context_(io_context),
       gcs_actor_table_(gcs_actor_table),
       gcs_node_manager_(gcs_node_manager),
@@ -45,7 +46,8 @@ GcsActorScheduler::GcsActorScheduler(
       raylet_client_pool_(raylet_client_pool),
       worker_client_pool_(worker_client_pool),
       scheduler_placement_time_ms_histogram_(scheduler_placement_time_ms_histogram),
-      clock_(clock) {
+      clock_(clock),
+      get_bundle_location_(std::move(get_bundle_location)) {
   RAY_CHECK(schedule_failure_handler_ != nullptr && schedule_success_handler_ != nullptr);
 }
 
@@ -117,6 +119,20 @@ NodeID GcsActorScheduler::SelectForwardingNode(std::shared_ptr<GcsActor> actor) 
     const auto node_id = lease_spec.GetNodeAffinitySchedulingStrategyNodeId();
     if (gcs_node_manager_.GetAliveNode(node_id).has_value()) {
       return node_id;
+    }
+  }
+
+  // A specific bundle has a single committed location. Ask its raylet directly
+  // instead of waiting for the owner's raylet to learn the PG resource keys.
+  // Keep the original lease constraints and normal queueing/retry semantics.
+  if (get_bundle_location_ &&
+      lease_spec.GetSchedulingStrategy().has_placement_group_scheduling_strategy()) {
+    const auto bundle_id = lease_spec.PlacementGroupBundleId();
+    if (bundle_id.second >= 0 && !bundle_id.first.IsNil()) {
+      const auto target = get_bundle_location_(bundle_id);
+      if (target && gcs_node_manager_.IsNodeAlive(*target)) {
+        return *target;
+      }
     }
   }
 

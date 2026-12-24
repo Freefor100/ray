@@ -1864,6 +1864,49 @@ TEST_F(ClusterResourceSchedulerTest, LabelSelectorIsSchedulableOnNodeTest) {
   ASSERT_FALSE(result_2.IsInfeasible());
 }
 
+TEST_F(ClusterResourceSchedulerTest, IndexedPgActorSkipsRemoteScanOnLocalHit) {
+  const auto pg = PlacementGroupID::Of(JobID::FromInt(1));
+  const auto key = "CPU_group_0_" + pg.Hex();
+  const scheduling::NodeID local(node_name);
+  const scheduling::NodeID remote(NodeID::FromRandom().Binary());
+  int remote_checks = 0;
+  instrumented_io_context io_context;
+  ClusterResourceScheduler scheduler(
+      PeriodicalRunner::Create(io_context),
+      local,
+      {{key, 1}},
+      [&](scheduling::NodeID) {
+        ++remote_checks;
+        return true;
+      },
+      fake_gauge_,
+      clock_);
+  scheduler.GetClusterResourceManager().UpdateResourceCapacity(
+      remote, ResourceID::CPU(), 1);
+  rpc::LeaseSpec spec;
+  spec.set_type(rpc::TaskType::ACTOR_CREATION_TASK);
+  (*spec.mutable_required_resources())[key] = 1;
+  auto *strategy =
+      spec.mutable_scheduling_strategy()->mutable_placement_group_scheduling_strategy();
+  strategy->set_placement_group_id(pg.Binary());
+  strategy->set_placement_group_bundle_index(0);
+  auto schedule = [&](bool exclude_local) {
+    return scheduler.GetBestSchedulableNode(
+        LeaseSpecification(spec), "", exclude_local, false);
+  };
+  EXPECT_EQ(schedule(false).node_id, local);
+  EXPECT_EQ(remote_checks, 0);
+  EXPECT_FALSE(schedule(true).IsScheduled());
+  EXPECT_GT(remote_checks, 0);
+
+  // Even for an exact bundle, the target raylet must enforce label constraints.
+  auto *constraint = spec.mutable_label_selector()->add_label_constraints();
+  constraint->set_label_key("zone");
+  constraint->set_operator_(rpc::LabelSelectorOperator::LABEL_OPERATOR_IN);
+  constraint->add_label_values("other");
+  EXPECT_TRUE(schedule(false).IsInfeasible());
+}
+
 TEST_F(ClusterResourceSchedulerTest, LabelSelectorHardNodeAffinityTest) {
   // Setup scheduler with two nodes.
   absl::flat_hash_map<ResourceID, double> node_resources_map({{ResourceID::CPU(), 1}});

@@ -267,6 +267,22 @@ NodeSchedulingResult ClusterResourceScheduler::GetBestSchedulableNode(
     const std::string &preferred_node_id,
     bool exclude_local_node,
     bool requires_object_store_memory) {
+  // An indexed PG actor can only run where its bundle is reserved. Check a
+  // local hit with the lease's resource IDs before building fallback selectors
+  // or converting the PG resources to names for a cluster-wide search.
+  const auto &strategy = lease_spec.GetSchedulingStrategy();
+  if (!exclude_local_node && strategy.has_placement_group_scheduling_strategy() &&
+      lease_spec.IsActorCreationTask() &&
+      strategy.placement_group_scheduling_strategy().placement_group_bundle_index() >=
+          0) {
+    const ResourceRequest request(lease_spec.GetRequiredPlacementResources().Resources(),
+                                  requires_object_store_memory,
+                                  lease_spec.GetLabelSelector());
+    if (IsSchedulable(request, local_node_id_)) {
+      return NodeSchedulingResult::Scheduled(local_node_id_);
+    }
+  }
+
   // Construct list of references to all LabelSelectors, from both the `label_selector`
   // and `fallback_strategy` arguments.
   std::vector<std::reference_wrapper<const LabelSelector>> label_selectors;
@@ -298,7 +314,7 @@ NodeSchedulingResult ClusterResourceScheduler::GetBestSchedulableNode(
     const auto result = GetBestSchedulableNode(
         lease_spec.GetRequiredPlacementResources().GetResourceMap(),
         label_selector,
-        lease_spec.GetMessage().scheduling_strategy(),
+        strategy,
         requires_object_store_memory,
         lease_spec.IsActorCreationTask(),
         exclude_local_node,

@@ -14,6 +14,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -293,6 +294,12 @@ class GcsPlacementGroupScheduler : public GcsPlacementGroupSchedulerInterface {
                              rpc::RayletClientPool &raylet_client_pool);
 
   virtual ~GcsPlacementGroupScheduler() = default;
+
+  /// Look up a committed reservation on the GCS event loop. Prepared bundles
+  /// are not routable until the target raylet has acknowledged the commit.
+  std::optional<NodeID> GetCommittedBundleLocation(const BundleID &bundle_id) const {
+    return committed_bundle_location_index_.GetBundleLocation(bundle_id);
+  }
 
   /// Schedule unplaced bundles of the specified placement group.
   /// If there is no available nodes then the `schedule_failed_handler` will be

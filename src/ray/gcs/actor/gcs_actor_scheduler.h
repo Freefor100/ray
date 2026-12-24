@@ -18,6 +18,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -51,8 +52,8 @@ using GcsActorSchedulerSuccessCallback =
 
 class GcsActorSchedulerInterface {
  public:
-  /// Forward the actor to a Raylet for scheduling. The target Raylet is the same node for
-  /// the actor's owner, or selected randomly.
+  /// Forward the actor to a raylet for scheduling, preferring an explicitly
+  /// targeted node or the location of a specified placement group bundle.
   ///
   /// \param actor The actor to be scheduled.
   virtual void Schedule(std::shared_ptr<GcsActor> actor) = 0;
@@ -103,6 +104,8 @@ class GcsActorSchedulerInterface {
 /// This class is not thread-safe.
 class GcsActorScheduler : public GcsActorSchedulerInterface {
  public:
+  using BundleLocationLookup = std::function<std::optional<NodeID>(const BundleID &)>;
+
   /// Create a GcsActorScheduler
   ///
   /// \param io_context The main event loop.
@@ -117,6 +120,8 @@ class GcsActorScheduler : public GcsActorSchedulerInterface {
   /// \param worker_client_pool Pool to manage connections to core worker clients.
   /// \param scheduler_placement_time_ms_histogram Histogram of the time it took to
   /// schedule an Actor Creation Task on a worker.
+  /// \param clock Clock used for scheduling metrics.
+  /// \param get_bundle_location Synchronous lookup of the committed PG bundle.
   explicit GcsActorScheduler(
       instrumented_io_context &io_context,
       GcsActorTable &gcs_actor_table,
@@ -126,7 +131,8 @@ class GcsActorScheduler : public GcsActorSchedulerInterface {
       rpc::RayletClientPool &raylet_client_pool,
       rpc::CoreWorkerClientPool &worker_client_pool,
       ray::observability::MetricInterface &scheduler_placement_time_ms_histogram,
-      ClockInterface &clock);
+      ClockInterface &clock,
+      BundleLocationLookup get_bundle_location = nullptr);
 
   ~GcsActorScheduler() override = default;
 
@@ -364,6 +370,7 @@ class GcsActorScheduler : public GcsActorSchedulerInterface {
 
   ray::observability::MetricInterface &scheduler_placement_time_ms_histogram_;
   ClockInterface &clock_;
+  const BundleLocationLookup get_bundle_location_;
 
   /// Select a node where the actor is forwarded (for queueing and scheduling).
   ///
@@ -384,6 +391,7 @@ class GcsActorScheduler : public GcsActorSchedulerInterface {
   FRIEND_TEST(GcsActorSchedulerTest, TestReschedule);
   FRIEND_TEST(GcsActorSchedulerTest, TestReleaseUnusedActorWorkers);
   FRIEND_TEST(GcsActorSchedulerTest, TestSelectForwardingNodeForHardNodeAffinity);
+  FRIEND_TEST(GcsActorSchedulerTest, TestIndexedBundleForwarding);
   FRIEND_TEST(GcsActorSchedulerTest, TestSelectForwardingNodeForNodeAffinityStrategy);
 
   friend class GcsActorSchedulerMockTest;

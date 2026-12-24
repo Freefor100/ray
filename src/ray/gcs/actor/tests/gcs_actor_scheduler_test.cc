@@ -17,6 +17,7 @@
 
 #include <future>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -165,7 +166,11 @@ class GcsActorSchedulerTest : public ::testing::Test {
         *raylet_client_pool_,
         *worker_client_pool_,
         fake_scheduler_placement_time_ms_histogram_,
-        clock_);
+        clock_,
+        [this](const BundleID &bundle_id) {
+          bundle_lookups_.push_back(bundle_id);
+          return bundle_location_;
+        });
   }
 
   void TearDown() override { io_context_->Stop(); }
@@ -284,6 +289,8 @@ class GcsActorSchedulerTest : public ::testing::Test {
   ray::Clock clock_;
   std::unique_ptr<ClusterResourceScheduler> cluster_resource_scheduler_;
   std::shared_ptr<FakeGcsActorScheduler> gcs_actor_scheduler_;
+  std::optional<NodeID> bundle_location_;
+  std::vector<BundleID> bundle_lookups_;
   std::shared_ptr<CounterMap<std::pair<rpc::ActorTableData::ActorState, std::string>>>
       counter;
   std::vector<std::shared_ptr<gcs::GcsActor>> failure_actors_;
@@ -816,6 +823,55 @@ TEST_F(GcsActorSchedulerTest, TestReleaseUnusedActorWorkers) {
   ASSERT_TRUE(raylet_client_->ReplyReleaseUnusedActorWorkers());
   gcs_actor_scheduler_->DoRetryLeasingWorkerFromNode(actor, node);
   ASSERT_EQ(raylet_client_->num_workers_requested, 1);
+}
+
+TEST_F(GcsActorSchedulerTest, TestIndexedBundleForwarding) {
+  const auto owner = NodeID::FromBinary(AddNewNode({{"CPU", 1}})->node_id());
+  const auto target = NodeID::FromBinary(AddNewNode({{"CPU", 1}})->node_id());
+  const auto pg = PlacementGroupID::Of(JobID::FromInt(1));
+  auto spec = MakeActorTaskSpec({{"CPU", 1}});
+  spec.mutable_caller_address()->set_node_id(owner.Binary());
+  auto forward = [&]() {
+    return gcs_actor_scheduler_->SelectForwardingNode(MakeGcsActor(spec));
+  };
+
+  // Ordinary and wildcard requests must not pay for a bundle lookup.
+  bundle_location_ = target;
+  EXPECT_EQ(forward(), owner);
+  auto *strategy =
+      spec.mutable_scheduling_strategy()->mutable_placement_group_scheduling_strategy();
+  strategy->set_placement_group_id(pg.Binary());
+  strategy->set_placement_group_bundle_index(-1);
+  EXPECT_EQ(forward(), owner);
+  EXPECT_TRUE(bundle_lookups_.empty());
+
+  strategy->set_placement_group_bundle_index(0);
+  auto actor = MakeGcsActor(spec);
+  gcs_actor_scheduler_->Schedule(actor);
+  EXPECT_EQ(actor->GetNodeID(), target);
+  EXPECT_FALSE(actor->GetGrantOrReject());
+  EXPECT_EQ(raylet_client_->num_workers_requested, 1);
+  ASSERT_EQ(bundle_lookups_.size(), 1u);
+  EXPECT_EQ(bundle_lookups_.back(), BundleID(pg, 0));
+
+  // A retry must observe a missing, dead, or relocated bundle, not a cached hint.
+  strategy->set_placement_group_bundle_index(3);
+  bundle_location_.reset();
+  EXPECT_EQ(forward(), owner);
+  EXPECT_EQ(bundle_lookups_.back(), BundleID(pg, 3));
+  bundle_location_ = NodeID::FromRandom();
+  EXPECT_EQ(forward(), owner);
+  bundle_location_ = target;
+  EXPECT_EQ(forward(), target);
+
+  // An explicit hard node label has priority over the location hint.
+  auto *constraint = spec.mutable_label_selector()->add_label_constraints();
+  constraint->set_label_key(kLabelKeyNodeID);
+  constraint->set_operator_(rpc::LabelSelectorOperator::LABEL_OPERATOR_IN);
+  constraint->add_label_values(owner.Hex());
+  bundle_lookups_.clear();
+  EXPECT_EQ(forward(), owner);
+  EXPECT_TRUE(bundle_lookups_.empty());
 }
 
 TEST_F(GcsActorSchedulerTest, TestSelectForwardingNodeForHardNodeAffinity) {
