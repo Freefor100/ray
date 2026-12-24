@@ -23,6 +23,7 @@
 #include "absl/container/flat_hash_map.h"
 #include "ray/common/scheduling/cluster_resource_data.h"
 #include "ray/common/scheduling/fixed_point.h"
+#include "ray/common/scheduling/resource_view_codec.h"
 #include "ray/observability/metric_interface.h"
 #include "ray/ray_syncer/ray_syncer.h"
 #include "ray/util/clock.h"
@@ -158,7 +159,8 @@ class LocalResourceManager : public syncer::ReporterInterface {
       int64_t after_version, syncer::MessageType message_type) const override;
 
   void PopulateResourceViewSyncMessage(
-      syncer::ResourceViewSyncMessage &resource_view_sync_message) const;
+      syncer::ResourceViewSyncMessage &resource_view_sync_message,
+      bool compact = false) const;
 
   /// Record the metrics.
   void RecordMetrics() const;
@@ -259,6 +261,7 @@ class LocalResourceManager : public syncer::ReporterInterface {
   /// Each entry tracks the current idle time (or nullopt if busy) and optionally
   /// a saved time for speculative busy marking (used only for WorkFootprints).
   absl::flat_hash_map<WorkArtifact, IdleTimeState> idle_time_states_;
+  mutable ResourceViewEncoder resource_view_encoder_;
   ClockInterface &clock_;
   /// Function to get used object store memory.
   std::function<int64_t(void)> get_used_object_store_memory_;

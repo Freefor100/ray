@@ -1111,6 +1111,33 @@ TEST_F(NodeManagerTest, TestConsumeSyncMessages) {
             kTestTotalCpuResource);
 }
 
+TEST_F(NodeManagerTest, MixedResourceEncodings) {
+  auto legacy = std::make_shared<syncer::RaySyncMessage>();
+  auto compact = std::make_shared<syncer::RaySyncMessage>();
+  legacy->set_node_id(NodeID::FromRandom().Binary());
+  compact->set_node_id(NodeID::FromRandom().Binary());
+  syncer::ResourceViewSyncMessage payload;
+  (*payload.mutable_resources_total())["CPU"] = 4;
+  legacy->set_sync_message(payload.SerializeAsString());
+  payload.clear_resources_total();
+  auto *entry = payload.mutable_compact()->add_resources();
+  entry->set_total(8);
+  entry->set_available(3);
+  (*payload.mutable_labels())["rack"] = "rack1";
+  compact->set_sync_message(payload.SerializeAsString());
+  const int before = cluster_lease_manager_->num_schedule_and_grant_leases;
+  node_manager_->ConsumeSyncMessages(syncer::MessageType::RESOURCE_VIEW,
+                                     {legacy, compact});
+  EXPECT_EQ(cluster_lease_manager_->num_schedule_and_grant_leases, before + 1);
+  const auto &manager = cluster_resource_scheduler_->GetClusterResourceManager();
+  const auto &first = manager.GetNodeResources(scheduling::NodeID(legacy->node_id()));
+  const auto &second = manager.GetNodeResources(scheduling::NodeID(compact->node_id()));
+  EXPECT_EQ(first.total.Get(scheduling::ResourceID::CPU()), 4);
+  EXPECT_EQ(second.total.Get(scheduling::ResourceID::CPU()), 8);
+  EXPECT_EQ(second.GetAvailableSum(scheduling::ResourceID::CPU()), 3);
+  EXPECT_EQ(second.labels.at("rack"), "rack1");
+}
+
 // Tests that a batch of resource views is applied in full with one scheduling pass.
 TEST_F(NodeManagerTest, TestConsumeSyncMessagesSchedulesOncePerBatch) {
   auto make_resource_view = [](const NodeID &node_id) {

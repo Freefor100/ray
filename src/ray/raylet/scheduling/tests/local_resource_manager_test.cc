@@ -431,6 +431,66 @@ TEST_F(LocalResourceManagerTest, PopulateResourceViewSyncMessage) {
   ASSERT_EQ(msg.labels().at("label2"), "value2");
 }
 
+TEST_F(LocalResourceManagerTest, CompactViewRoundTrip) {
+  const std::string pg(36, 'a');
+  const ResourceID indexed("GPU_group_128_" + pg);
+  const ResourceID wildcard("GPU_group_" + pg);
+  const ResourceID marker("bundle_group_128_" + pg);
+  const ResourceID other("my_group_custom_group_0_" + std::string(36, 'b'));
+  const ResourceID noncanonical("CPU_group_00_" + pg);
+  CreateManagerWithFakeClock({{ResourceID::CPU(), 1},
+                              {ResourceID::Memory(), 1024},
+                              {ResourceID::GPU(), 1},
+                              {ResourceID::ObjectStoreMemory(), 100},
+                              {indexed, 1},
+                              {wildcard, 1},
+                              {marker, 1000},
+                              {other, 0.25},
+                              {noncanonical, 3}});
+  manager->SubtractResourceInstances(indexed, {1.0});
+  manager->SubtractResourceInstances(ResourceID::CPU(), {2.0}, true);
+  manager->MarkFootprintAsBusy(WorkFootprint::NODE_WORKERS);
+  manager->MarkFootprintAsBusy(WorkFootprint::PULLING_TASK_ARGUMENTS);
+  auto check = [&](int groups) {
+    syncer::ResourceViewSyncMessage before;
+    syncer::ResourceViewSyncMessage after;
+    manager->PopulateResourceViewSyncMessage(before);
+    manager->PopulateResourceViewSyncMessage(after, true);
+    EXPECT_FALSE(before.has_compact());
+    ASSERT_TRUE(after.has_compact());
+    EXPECT_EQ(after.compact().pg_ids_size(), groups);
+    EXPECT_TRUE(after.resources_total().empty());
+    EXPECT_TRUE(after.resources_available().empty());
+    EXPECT_EQ(after.node_activity_size(), 2);
+    EXPECT_EQ(after.compact().activity_refs_size(), before.node_activity_size());
+    EXPECT_LT(after.ByteSizeLong(), before.ByteSizeLong());
+    ASSERT_TRUE(after.ParseFromString(after.SerializeAsString()));
+    NodeResourceSet total, available;
+    ASSERT_TRUE(DecodeResourceView(after, total, available));
+    ASSERT_TRUE(ExpandResourceView(after));
+    EXPECT_FALSE(after.has_compact());
+    EXPECT_EQ(after.resources_total_size(), before.resources_total_size());
+    EXPECT_EQ(after.resources_available_size(), before.resources_available_size());
+    for (const auto &[name, value] : before.resources_total()) {
+      EXPECT_EQ(after.resources_total().at(name), value);
+      EXPECT_EQ(total.Get(ResourceID(name)), FixedPoint(value));
+    }
+    for (const auto &[name, value] : before.resources_available()) {
+      EXPECT_EQ(after.resources_available().at(name), value);
+      EXPECT_EQ(available.Get(ResourceID(name)), FixedPoint(value));
+    }
+    EXPECT_EQ(after.resources_available().at("CPU"), 0);
+    EXPECT_FALSE(after.resources_available().contains(indexed.Binary()));
+    ASSERT_EQ(after.node_activity_size(), before.node_activity_size());
+    for (int i = 0; i < before.node_activity_size(); ++i) {
+      EXPECT_EQ(after.node_activity(i), before.node_activity(i));
+    }
+  };
+  check(2);
+  manager->DeleteLocalResource(other);
+  check(1);
+}
+
 TEST_F(LocalResourceManagerTest, MaybeMarkFootprintAsBusyPreservesIdleTime) {
   // Test that MaybeMarkFootprintAsBusy saves the idle time and restores it
   // when MarkFootprintAsIdle is called, preserving the original idle duration.

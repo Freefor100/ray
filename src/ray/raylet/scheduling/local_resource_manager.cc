@@ -67,6 +67,7 @@ void LocalResourceManager::DeleteLocalResource(scheduling::ResourceID resource_i
   local_resources_.available.Remove(resource_id);
   local_resources_.total.Remove(resource_id);
   idle_time_states_.erase(resource_id);
+  resource_view_encoder_.Forget(resource_id);
   OnResourceOrStateChanged();
 }
 
@@ -356,25 +357,30 @@ double LocalResourceManager::GetLocalAvailableCpus() const {
 }
 
 void LocalResourceManager::PopulateResourceViewSyncMessage(
-    syncer::ResourceViewSyncMessage &resource_view_sync_message) const {
+    syncer::ResourceViewSyncMessage &resource_view_sync_message, bool compact) const {
   NodeResources resources = ToNodeResources();
 
   // Populate node labels.
   resource_view_sync_message.mutable_labels()->insert(resources.labels.begin(),
                                                       resources.labels.end());
 
-  auto total = resources.total.GetResourceMap();
-  resource_view_sync_message.mutable_resources_total()->insert(total.begin(),
-                                                               total.end());
+  if (compact) {
+    resource_view_encoder_.Encode(
+        resources.total, resources.GetAvailable(), resource_view_sync_message);
+  } else {
+    auto total = resources.total.GetResourceMap();
+    resource_view_sync_message.mutable_resources_total()->insert(total.begin(),
+                                                                 total.end());
 
-  for (const auto &[resource_name, available] : resources.GetAvailableResourceMap()) {
-    // Resource availability can be negative locally but treat it as 0
-    // when we broadcast to others since other parts of the
-    // system assume resource availability cannot be negative and
-    // there is no difference between negative and zero from other nodes
-    // and gcs's point of view.
-    (*resource_view_sync_message.mutable_resources_available())[resource_name] =
-        std::max(available, 0.0);
+    for (const auto &[resource_name, available] : resources.GetAvailableResourceMap()) {
+      // Resource availability can be negative locally but treat it as 0
+      // when we broadcast to others since other parts of the
+      // system assume resource availability cannot be negative and
+      // there is no difference between negative and zero from other nodes
+      // and gcs's point of view.
+      (*resource_view_sync_message.mutable_resources_available())[resource_name] =
+          std::max(available, 0.0);
+    }
   }
 
   if (get_pull_manager_at_capacity_ != nullptr) {
@@ -400,15 +406,20 @@ void LocalResourceManager::PopulateResourceViewSyncMessage(
       if (iter.first.index() == 0) {
         switch (std::get<WorkFootprint>(iter.first)) {
         case WorkFootprint::NODE_WORKERS:
-          resource_view_sync_message.add_node_activity("Busy workers on node.");
+          ResourceViewEncoder::AddLiteralActivity("Busy workers on node.",
+                                                  resource_view_sync_message);
           break;
         case WorkFootprint::PULLING_TASK_ARGUMENTS:
-          resource_view_sync_message.add_node_activity("Pulling task arguments.");
+          ResourceViewEncoder::AddLiteralActivity("Pulling task arguments.",
+                                                  resource_view_sync_message);
           break;
         default:
           UNREACHABLE;
         }
         // If it is a ResourceID
+      } else if (compact) {
+        resource_view_encoder_.AddResourceActivity(std::get<ResourceID>(iter.first),
+                                                   resource_view_sync_message);
       } else {
         std::stringstream out;
         out << "Resource: " << std::get<ResourceID>(iter.first).Binary()
@@ -433,7 +444,8 @@ std::optional<syncer::RaySyncMessage> LocalResourceManager::CreateSyncMessage(
 
   syncer::RaySyncMessage msg;
   syncer::ResourceViewSyncMessage resource_view_sync_message;
-  PopulateResourceViewSyncMessage(resource_view_sync_message);
+  PopulateResourceViewSyncMessage(resource_view_sync_message,
+                                  RayConfig::instance().enable_compact_resource_view());
 
   msg.set_node_id(local_node_id_.Binary());
   msg.set_version(version_);

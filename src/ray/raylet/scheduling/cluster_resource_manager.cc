@@ -20,6 +20,7 @@
 
 #include "ray/common/grpc_util.h"
 #include "ray/common/ray_config.h"
+#include "ray/common/scheduling/resource_view_codec.h"
 #include "ray/raylet/metrics.h"
 
 namespace ray {
@@ -80,20 +81,31 @@ void ClusterResourceManager::AddOrUpdateNode(scheduling::NodeID node_id,
 bool ClusterResourceManager::UpdateNode(
     scheduling::NodeID node_id,
     const syncer::ResourceViewSyncMessage &resource_view_sync_message) {
-  if (!nodes_.contains(node_id)) {
+  NodeResourceSet total;
+  NodeResourceSet available;
+  if (resource_view_sync_message.has_compact()) {
+    if (!DecodeResourceView(resource_view_sync_message, total, available)) {
+      RAY_LOG(WARNING) << "Ignoring invalid compact resource view";
+      return false;
+    }
+    // Like SetNodeLabels for a legacy snapshot, accept a view received before
+    // the node's ALIVE notification. The caller already filtered dead nodes.
+    nodes_.try_emplace(node_id, NodeResources{});
+  } else if (!nodes_.contains(node_id)) {
     return false;
+  } else {
+    total =
+        NodeResourceSet(MapFromProtobuf(resource_view_sync_message.resources_total()));
+    available = NodeResourceSet(
+        MapFromProtobuf(resource_view_sync_message.resources_available()));
   }
 
-  const auto resources_total =
-      MapFromProtobuf(resource_view_sync_message.resources_total());
-  const auto resources_available =
-      MapFromProtobuf(resource_view_sync_message.resources_available());
   auto node_labels = MapFromProtobuf(resource_view_sync_message.labels());
   NodeResources local_view;
   RAY_CHECK(GetNodeResources(node_id, &local_view));
 
-  local_view.total = NodeResourceSet(resources_total);
-  local_view.SetAvailable(NodeResourceSet(resources_available));
+  local_view.total = std::move(total);
+  local_view.SetAvailable(std::move(available));
   local_view.labels = std::move(node_labels);
   local_view.object_pulls_queued = resource_view_sync_message.object_pulls_queued();
 

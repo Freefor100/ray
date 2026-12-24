@@ -64,6 +64,10 @@ RAY_CONFIG(uint64_t, gcs_pull_resource_loads_period_milliseconds, 1000)
 /// The duration between reporting resources sent by the raylets.
 RAY_CONFIG(uint64_t, raylet_report_resources_period_milliseconds, 100)
 
+// Enable only when all Raylets and GCS support CompactResourceView. Readers
+// always accept the original string maps, including during rollback.
+RAY_CONFIG(bool, enable_compact_resource_view, false)
+
 /// The duration between raylet check memory pressure and send gc request
 RAY_CONFIG(uint64_t, raylet_check_gc_period_milliseconds, 100)
 

@@ -28,6 +28,35 @@ message CommandsSyncMessage {
   bool should_global_gc = 1;
 }
 
+// A self-contained resource snapshot. Wire codes are stable across processes,
+// unlike the integers assigned locally to custom resource names.
+message CompactResourceView {
+  message Resource {
+    enum Kind {
+      CPU = 0;
+      MEMORY = 1;
+      GPU = 2;
+      OBJECT_STORE_MEMORY = 3;
+      BUNDLE = 4;
+      CUSTOM = 5;
+    }
+    Kind kind = 1;
+    string custom_name = 2;
+    // Zero means an ordinary resource. Otherwise a one-based index into pg_ids.
+    uint32 pg_ref = 3;
+    // For PG resources zero denotes the wildcard, otherwise bundle index + 1.
+    uint32 bundle = 4;
+    // An explicit zero and a missing entry have different meanings.
+    optional double total = 5;
+    optional double available = 6;
+  }
+  repeated bytes pg_ids = 1;
+  repeated Resource resources = 2;
+  // In activity order, a one-based resource index means "currently in use".
+  // Zero consumes the next literal in node_activity. If absent, all are literals.
+  repeated uint32 activity_refs = 3;
+}
+
 message ResourceViewSyncMessage {
   // Resource capacity currently available on this node manager.
   map<string, double> resources_available = 1;
@@ -48,6 +77,8 @@ message ResourceViewSyncMessage {
   repeated string node_activity = 7;
   // The key-value labels of this node.
   map<string, string> labels = 8;
+  // Replaces both resource maps when enabled for the entire cluster.
+  CompactResourceView compact = 9;
 }
 
 message RaySyncMessage {

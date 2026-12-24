@@ -187,6 +187,11 @@ class NodeResourceSet {
   /// Return all the ids of explicit resources that this set has.
   std::set<ResourceID> ExplicitResourceIds() const;
 
+  /// Entries that would be exported by GetResourceMap(), without name lookups.
+  const absl::flat_hash_map<ResourceID, FixedPoint> &ExplicitResources() const {
+    return resources_;
+  }
+
   std::string DebugString() const;
 
  private:

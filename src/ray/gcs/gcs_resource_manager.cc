@@ -14,11 +14,13 @@
 
 #include "ray/gcs/gcs_resource_manager.h"
 
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <utility>
 
 #include "ray/common/ray_config.h"
+#include "ray/common/scheduling/resource_view_codec.h"
 #include "ray/gcs/state_util.h"
 #include "ray/util/logging.h"
 
@@ -49,10 +51,25 @@ void GcsResourceManager::ConsumeSyncMessages(
           // COMMANDS channel is currently unused.
         } else if (message_type == syncer::MessageType::RESOURCE_VIEW) {
           for (const auto &message : messages) {
-            syncer::ResourceViewSyncMessage resource_view_sync_message;
-            resource_view_sync_message.ParseFromString(message->sync_message());
-            UpdateFromResourceView(NodeID::FromBinary(message->node_id()),
-                                   resource_view_sync_message);
+            auto consume = [&](syncer::ResourceViewSyncMessage &view) {
+              if (!view.ParseFromString(message->sync_message()) ||
+                  !ExpandResourceView(view)) {
+                RAY_LOG(WARNING) << "Ignoring invalid resource view";
+                return;
+              }
+              UpdateFromResourceView(NodeID::FromBinary(message->node_id()), view);
+            };
+            if (RayConfig::instance().enable_compact_resource_view()) {
+              // The expanded view is consumed synchronously. Reclaim the
+              // temporary entries and both maps as a unit after this report.
+              alignas(std::max_align_t) char storage[8192];
+              google::protobuf::Arena arena(storage, sizeof(storage));
+              consume(*google::protobuf::Arena::Create<syncer::ResourceViewSyncMessage>(
+                  &arena));
+            } else {
+              syncer::ResourceViewSyncMessage view;
+              consume(view);
+            }
           }
         } else {
           RAY_LOG(FATAL) << "Unsupported message type: " << message_type;

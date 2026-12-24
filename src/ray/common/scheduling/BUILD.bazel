@@ -84,6 +84,26 @@ ray_cc_library(
 )
 
 ray_cc_library(
+    name = "resource_view_codec",
+    srcs = ["resource_view_codec.cc"],
+    hdrs = ["resource_view_codec.h"],
+    visibility = [
+        ":__subpackages__",
+        "//src/ray/gcs:__pkg__",
+        "//src/ray/raylet:__subpackages__",
+    ],
+    deps = [
+        ":resource_set",
+        "//src/ray/common:id",
+        "//src/ray/protobuf:ray_syncer_cc_proto",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/strings",
+        "@com_google_protobuf//:protobuf",
+    ],
+)
+
+ray_cc_library(
     name = "cluster_resource_data",
     srcs = ["cluster_resource_data.cc"],
     hdrs = ["cluster_resource_data.h"],

@@ -61,6 +61,7 @@ ray_cc_library(
         "//src/ray/common:lease",
         "//src/ray/common:ray_config",
         "//src/ray/common/scheduling:cluster_resource_data",
+        "//src/ray/common/scheduling:resource_view_codec",
         "//src/ray/protobuf:gcs_cc_proto",
         "//src/ray/raylet:metrics",
         "//src/ray/util:container_util",
@@ -175,6 +176,7 @@ ray_cc_library(
     deps = [
         "//src/ray/common/scheduling:cluster_resource_data",
         "//src/ray/common/scheduling:placement_group_util",
+        "//src/ray/common/scheduling:resource_view_codec",
         "//src/ray/observability:metric_interface",
         "//src/ray/protobuf:gcs_cc_proto",
         "//src/ray/protobuf:node_manager_cc_proto",

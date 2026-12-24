@@ -65,6 +65,38 @@ class GcsResourceManagerTest : public ::testing::Test {
   std::shared_ptr<gcs::GcsResourceManager> gcs_resource_manager_;
 };
 
+TEST_F(GcsResourceManagerTest, CompactResourceUpdates) {
+  auto node = GenNodeInfo();
+  (*node->mutable_resources_total())["CPU"] = 1;
+  gcs_resource_manager_->OnNodeAdd(*node);
+  auto send = [&](const syncer::ResourceViewSyncMessage &payload) {
+    auto message = std::make_shared<syncer::RaySyncMessage>();
+    message->set_node_id(node->node_id());
+    message->set_sync_message(payload.SerializeAsString());
+    gcs_resource_manager_->ConsumeSyncMessages(syncer::MessageType::RESOURCE_VIEW,
+                                               {message});
+    io_service_.poll();
+  };
+  syncer::ResourceViewSyncMessage view;
+  auto *entry = view.mutable_compact()->add_resources();
+  entry->set_total(4);
+  entry->set_available(2);
+  view.mutable_compact()->add_activity_refs(1);
+  send(view);
+  const auto id = scheduling::NodeID(node->node_id());
+  EXPECT_EQ(cluster_resource_manager_.GetNodeResources(id).total.Get(ResourceID::CPU()),
+            4);
+  EXPECT_EQ(
+      cluster_resource_manager_.GetNodeResources(id).GetAvailableSum(ResourceID::CPU()),
+      2);
+  // An invalid reference must not overwrite the last usable snapshot.
+  entry->set_total(8);
+  entry->set_pg_ref(1);
+  send(view);
+  EXPECT_EQ(cluster_resource_manager_.GetNodeResources(id).total.Get(ResourceID::CPU()),
+            4);
+}
+
 TEST_F(GcsResourceManagerTest, TestBasic) {
   const std::string cpu_resource = "CPU";
   absl::flat_hash_map<std::string, double> resource_map;

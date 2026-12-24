@@ -37,6 +37,7 @@ NodeResources CreateNodeResources(double available_cpu,
 }
 
 struct ClusterResourceManagerTest : public ::testing::Test {
+  using Quantities = absl::flat_hash_map<std::string, double>;
   void SetUp() {
     ::testing::Test::SetUp();
     static instrumented_io_context io_context;
@@ -62,6 +63,58 @@ struct ClusterResourceManagerTest : public ::testing::Test {
   scheduling::NodeID node3 = scheduling::NodeID(3);
   std::unique_ptr<ClusterResourceManager> manager;
 };
+
+TEST_F(ClusterResourceManagerTest, CompactSnapshotReplacesPreviousVersion) {
+  ResourceViewEncoder encoder;
+  NodeResourceSet total, available;
+  const ResourceID pg("GPU_group_0_" + std::string(36, 'a'));
+  total.Set(pg, 1);
+  available.Set(pg, 0.25);
+  syncer::ResourceViewSyncMessage first, second;
+  encoder.Encode(total, available, first);
+  (*first.mutable_labels())["zone"] = "west";
+  first.set_object_pulls_queued(true);
+  first.set_idle_duration_ms(100);
+  ASSERT_TRUE(manager->UpdateNode(node3, first));
+  const auto &initial = manager->GetNodeResources(node3);
+  EXPECT_EQ(initial.GetAvailableSum(pg), FixedPoint(0.25));
+  EXPECT_EQ(initial.labels.at("zone"), "west");
+  EXPECT_TRUE(initial.object_pulls_queued);
+  EXPECT_EQ(initial.idle_resource_duration_ms, 100);
+  encoder.Encode(NodeResourceSet(), NodeResourceSet(), second);
+  ASSERT_TRUE(manager->UpdateNode(node3, second));
+  const auto &updated = manager->GetNodeResources(node3);
+  EXPECT_FALSE(updated.total.Has(pg));
+  EXPECT_TRUE(updated.labels.empty());
+  EXPECT_FALSE(updated.object_pulls_queued);
+}
+
+TEST_F(ClusterResourceManagerTest, InvalidResourceReferencesDoNotApply) {
+  auto reject = [&](syncer::ResourceViewSyncMessage bad) {
+    EXPECT_FALSE(manager->UpdateNode(node0, bad));
+    EXPECT_EQ(manager->GetNodeResources(node0).total.Get(ResourceID::CPU()), 1);
+    EXPECT_FALSE(ExpandResourceView(bad));
+  };
+  syncer::ResourceViewSyncMessage msg;
+  auto *compact = msg.mutable_compact();
+  auto *entry = compact->add_resources();
+  entry->set_total(10);
+  entry->set_pg_ref(1);
+  reject(msg);
+  compact->add_pg_ids("short");
+  reject(msg);
+  compact->set_pg_ids(0, std::string(18, 'a'));
+  compact->add_activity_refs(2);
+  reject(msg);
+  compact->set_activity_refs(0, 0);
+  reject(msg);
+  compact->clear_activity_refs();
+  *compact->add_resources() = *entry;
+  reject(msg);
+  compact->mutable_resources()->RemoveLast();
+  (*msg.mutable_resources_total())["CPU"] = 1;
+  reject(msg);
+}
 
 TEST_F(ClusterResourceManagerTest, UpdateNode) {
   // Prepare a sync message with updated totals/available, labels and flags.
@@ -112,20 +165,20 @@ TEST_F(ClusterResourceManagerTest, HasFeasibleResourcesTest) {
   ASSERT_FALSE(manager->HasFeasibleResources(node3, {}));
   ASSERT_FALSE(manager->HasFeasibleResources(
       node0,
-      ResourceMapToResourceRequest({{"GPU", 1}},
+      ResourceMapToResourceRequest(Quantities{{"GPU", 1}},
                                    /*requires_object_store_memory=*/false)));
   ASSERT_TRUE(manager->HasFeasibleResources(
       node0,
-      ResourceMapToResourceRequest({{"CPU", 1}},
+      ResourceMapToResourceRequest(Quantities{{"CPU", 1}},
                                    /*requires_object_store_memory=*/false)));
   manager->SubtractNodeAvailableResources(
       node0,
-      ResourceMapToResourceRequest({{"CPU", 1}},
+      ResourceMapToResourceRequest(Quantities{{"CPU", 1}},
                                    /*requires_object_store_memory=*/false));
   // node0 has no available CPU resource but it's still feasible.
   ASSERT_TRUE(manager->HasFeasibleResources(
       node0,
-      ResourceMapToResourceRequest({{"CPU", 1}},
+      ResourceMapToResourceRequest(Quantities{{"CPU", 1}},
                                    /*requires_object_store_memory=*/false)));
 }
 
@@ -134,32 +187,32 @@ TEST_F(ClusterResourceManagerTest, HasAvailableResourcesTest) {
       node3, {}, /*ignore_object_store_memory_requirement*/ false));
   ASSERT_TRUE(manager->HasAvailableResources(
       node0,
-      ResourceMapToResourceRequest({{"CPU", 1}},
+      ResourceMapToResourceRequest(Quantities{{"CPU", 1}},
                                    /*requires_object_store_memory=*/true),
       /*ignore_object_store_memory_requirement*/ false));
   ASSERT_FALSE(manager->HasAvailableResources(
       node0,
-      ResourceMapToResourceRequest({{"CUSTOM", 1}},
+      ResourceMapToResourceRequest(Quantities{{"CUSTOM", 1}},
                                    /*requires_object_store_memory=*/true),
       /*ignore_object_store_memory_requirement*/ false));
   ASSERT_TRUE(manager->HasAvailableResources(
       node1,
-      ResourceMapToResourceRequest({{"CUSTOM", 1}},
+      ResourceMapToResourceRequest(Quantities{{"CUSTOM", 1}},
                                    /*requires_object_store_memory=*/true),
       /*ignore_object_store_memory_requirement*/ false));
   ASSERT_TRUE(manager->HasAvailableResources(
       node2,
-      ResourceMapToResourceRequest({{"CPU", 1}},
+      ResourceMapToResourceRequest(Quantities{{"CPU", 1}},
                                    /*requires_object_store_memory=*/false),
       /*ignore_object_store_memory_requirement*/ false));
   ASSERT_FALSE(manager->HasAvailableResources(
       node2,
-      ResourceMapToResourceRequest({{"CPU", 1}},
+      ResourceMapToResourceRequest(Quantities{{"CPU", 1}},
                                    /*requires_object_store_memory=*/true),
       /*ignore_object_store_memory_requirement*/ false));
   ASSERT_TRUE(manager->HasAvailableResources(
       node2,
-      ResourceMapToResourceRequest({{"CPU", 1}},
+      ResourceMapToResourceRequest(Quantities{{"CPU", 1}},
                                    /*requires_object_store_memory=*/true),
       /*ignore_object_store_memory_requirement*/ true));
 }
@@ -170,21 +223,21 @@ TEST_F(ClusterResourceManagerTest, SubtractAndAddNodeAvailableResources) {
 
   manager->SubtractNodeAvailableResources(
       node0,
-      ResourceMapToResourceRequest({{"CPU", 1}},
+      ResourceMapToResourceRequest(Quantities{{"CPU", 1}},
                                    /*requires_object_store_memory=*/false));
   ASSERT_EQ(node_resources.GetAvailableSum(ResourceID::CPU()), 0);
   // Subtract again and make sure the available == 0.
   manager->SubtractNodeAvailableResources(
       node0,
-      ResourceMapToResourceRequest({{"CPU", 1}},
+      ResourceMapToResourceRequest(Quantities{{"CPU", 1}},
                                    /*requires_object_store_memory=*/false));
   ASSERT_EQ(node_resources.GetAvailableSum(ResourceID::CPU()), 0);
 
   // Add resources back.
-  manager->AddNodeAvailableResources(node0, ResourceSet({{"CPU", FixedPoint(1)}}));
+  manager->AddNodeAvailableResources(node0, ResourceSet(Quantities{{"CPU", 1.0}}));
   ASSERT_EQ(node_resources.GetAvailableSum(ResourceID::CPU()), 1);
   // Add again and make sure the available == 1 (<= total).
-  manager->AddNodeAvailableResources(node0, ResourceSet({{"CPU", FixedPoint(1)}}));
+  manager->AddNodeAvailableResources(node0, ResourceSet(Quantities{{"CPU", 1.0}}));
   ASSERT_EQ(node_resources.GetAvailableSum(ResourceID::CPU()), 1);
 }
 

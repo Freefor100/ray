@@ -3237,18 +3237,27 @@ void NodeManager::ConsumeSyncMessages(
         continue;
       }
       syncer::ResourceViewSyncMessage resource_view_sync_message;
-      resource_view_sync_message.ParseFromString(message->sync_message());
-      // Set node labels when node added.
-      absl::flat_hash_map<std::string, std::string> node_labels =
-          MapFromProtobuf(resource_view_sync_message.labels());
-      cluster_resource_scheduler_.GetClusterResourceManager().SetNodeLabels(
-          scheduling::NodeID(node_id.Binary()), std::move(node_labels));
-      ResourceRequest resources;
-      for (auto &resource_entry : resource_view_sync_message.resources_total()) {
-        resources.Set(scheduling::ResourceID(resource_entry.first),
-                      FixedPoint(resource_entry.second));
+      if (!resource_view_sync_message.ParseFromString(message->sync_message())) {
+        RAY_LOG(WARNING) << "Ignoring malformed resource view";
+        continue;
       }
-      const bool capacity_updated = ResourceCreateUpdated(node_id, resources);
+      // The compact decoder installs the full snapshot directly, including
+      // labels and capacities. No intermediate string maps or capacity deltas.
+      const bool compact = resource_view_sync_message.has_compact();
+      bool capacity_updated = false;
+      if (!compact) {
+        // Set node labels when node added.
+        absl::flat_hash_map<std::string, std::string> node_labels =
+            MapFromProtobuf(resource_view_sync_message.labels());
+        cluster_resource_scheduler_.GetClusterResourceManager().SetNodeLabels(
+            scheduling::NodeID(node_id.Binary()), std::move(node_labels));
+        ResourceRequest resources;
+        for (auto &resource_entry : resource_view_sync_message.resources_total()) {
+          resources.Set(scheduling::ResourceID(resource_entry.first),
+                        FixedPoint(resource_entry.second));
+        }
+        capacity_updated = ResourceCreateUpdated(node_id, resources);
+      }
       const bool usage_update = UpdateResourceUsage(node_id, resource_view_sync_message);
       resource_view_updated |= capacity_updated || usage_update;
     }
