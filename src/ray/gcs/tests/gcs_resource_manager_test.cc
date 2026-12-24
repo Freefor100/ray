@@ -133,6 +133,56 @@ TEST_F(GcsResourceManagerTest, TestBasic) {
       scheduling_node_id, resource_request.GetResourceSet()));
 }
 
+TEST_F(GcsResourceManagerTest, CompactQueryPreservesExactValuesAndExpiry) {
+  auto node = GenNodeInfo();
+  (*node->mutable_resources_total())["CPU"] = 1;
+  auto id = NodeID::FromBinary(node->node_id());
+  auto sid = scheduling::NodeID(node->node_id());
+  gcs_resource_manager_->OnNodeAdd(*node);
+  auto query = [&]() {
+    rpc::GetAllResourceUsageReply reply;
+    gcs_resource_manager_->HandleGetAllResourceUsage(
+        {}, &reply, [](Status, std::function<void()>, std::function<void()>) {});
+    return reply.resource_usage_data();
+  };
+  auto key = ResourceID::ForPlacementGroup(ResourceID::GPU(), std::string(18, 'g'), 2);
+  syncer::ResourceViewSyncMessage msg;
+  auto *compact = msg.mutable_compact();
+  compact->add_pg_ids(std::string(18, 'g'));
+  auto *item = compact->add_resources();
+  item->set_kind(rpc::syncer::CompactResourceView::Resource::GPU);
+  item->set_pg_ref(1);
+  item->set_bundle(3);
+  item->set_total(.12501);
+  item->set_available(0);
+  gcs_resource_manager_->UpdateFromResourceView(id, msg);
+  EXPECT_EQ(cluster_resource_manager_.GetNodeResources(sid).total.Get(key),
+            FixedPoint(.12501));
+  auto first = query();
+  ASSERT_EQ(first.batch_size(), 1);
+  EXPECT_DOUBLE_EQ(first.batch(0).resources_total().at(key.Binary()), .12501);
+  EXPECT_DOUBLE_EQ(first.batch(0).resources_available().at(key.Binary()), 0);
+  item->clear_total();
+  item->set_available(.1);
+  gcs_resource_manager_->UpdateFromResourceView(id, msg);
+  EXPECT_DOUBLE_EQ(query().batch(0).resources_total().at(key.Binary()), .12501);
+  EXPECT_DOUBLE_EQ(query().batch(0).resources_available().at(key.Binary()), .1);
+  item->set_pg_ref(2);
+  gcs_resource_manager_->UpdateFromResourceView(id, msg);
+  EXPECT_DOUBLE_EQ(query().batch(0).resources_available().at(key.Binary()), .1);
+  UpdateFromResourceViewSync(id, {{"CPU", 1}}, {{"CPU", 2}});
+  auto legacy = query();
+  EXPECT_EQ(legacy.batch(0).resources_total_size(), 1);
+  EXPECT_EQ(legacy.batch(0).resources_total().at("CPU"), 2);
+  item->set_pg_ref(1);
+  gcs_resource_manager_->UpdateFromResourceView(id, msg);
+  EXPECT_DOUBLE_EQ(query().batch(0).resources_total().at("CPU"), 2);
+  gcs_resource_manager_->OnNodeDead(id);
+  gcs_resource_manager_->UpdateFromResourceView(id, msg);
+  EXPECT_EQ(query().batch_size(), 0);
+  EXPECT_EQ(cluster_resource_manager_.NumNodes(), 0);
+}
+
 TEST_F(GcsResourceManagerTest, TestResourceUsageAPI) {
   auto node = GenNodeInfo();
   node->mutable_resources_total()->insert({"CPU", 2});

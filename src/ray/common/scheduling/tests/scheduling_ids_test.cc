@@ -15,6 +15,7 @@
 #include "ray/common/scheduling/scheduling_ids.h"
 
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "gtest/gtest.h"
@@ -60,6 +61,68 @@ TEST_F(SchedulingIDsTest, ImplicitNamePrefix) {
   const std::string name = std::string(kImplicitResourcePrefix) + "rack-a";
   EXPECT_TRUE(scheduling::ResourceID(name).IsImplicitResource());
   EXPECT_FALSE(scheduling::ResourceID("custom:" + name).IsImplicitResource());
+}
+
+TEST_F(SchedulingIDsTest, StructuredGroupKeysRoundTrip) {
+  using scheduling::ResourceID;
+  static_assert(sizeof(ResourceID) == sizeof(int64_t));
+  const std::string group(18, '\x01');
+  const std::string hex = "010101010101010101010101010101010101";
+  for (auto base : {ResourceID::CPU(),
+                    ResourceID::GPU(),
+                    ResourceID::Memory(),
+                    ResourceID::ObjectStoreMemory(),
+                    ResourceID::BundleMarker(),
+                    ResourceID("custom_group_model"),
+                    ResourceID(std::string(kImplicitResourcePrefix) + "test")}) {
+    const auto wildcard = ResourceID::ForPlacementGroup(base, group, -1);
+    EXPECT_TRUE(wildcard.IsPlacementGroup());
+    EXPECT_EQ(wildcard.Binary(), base.Binary() + "_group_" + hex);
+    EXPECT_EQ(ResourceID(wildcard.Binary()), wildcard);
+    EXPECT_EQ(wildcard.IsImplicitResource(), base.IsImplicitResource());
+    for (int64_t index : {0LL, 1LL, 123456LL, 4294967294LL}) {
+      auto id = ResourceID::ForPlacementGroup(base, group, index);
+      EXPECT_EQ(id.BundleIndex(), index);
+      EXPECT_EQ(id.Wildcard(), wildcard);
+      EXPECT_EQ(&id.Family(), &wildcard.Family());
+      EXPECT_EQ(id.Family().base_id, base.ToInt());
+      EXPECT_EQ(id.Family().group, group);
+      EXPECT_EQ(id.Binary(),
+                base.Binary() + "_group_" + std::to_string(index) + "_" + hex);
+      EXPECT_EQ(id, ResourceID(id.Binary()));
+      EXPECT_EQ(id, ResourceID(id.ToInt()));
+    }
+  }
+  ResourceID nested("rack_group_0_" + hex + "_group_4_" + hex);
+  EXPECT_EQ(nested.Binary(), "rack_group_0_" + hex + "_group_4_" + hex);
+  EXPECT_EQ(nested,
+            ResourceID::ForPlacementGroup(ResourceID("rack_group_0_" + hex), group, 4));
+  EXPECT_NE(ResourceID("CPU_group_00_" + hex), ResourceID("CPU_group_0_" + hex));
+  for (const auto &odd : {"CPU_group_00_" + hex,
+                          "CPU_group_4294967295_" + hex,
+                          "CPU_group_" + std::string(36, 'A'),
+                          std::string("CPU_group_aaa")}) {
+    EXPECT_FALSE(ResourceID(odd).IsPlacementGroup());
+    EXPECT_EQ(ResourceID(odd).Binary(), odd);
+  }
+}
+
+TEST_F(SchedulingIDsTest, GroupKeysSurviveConcurrentInsertion) {
+  using scheduling::ResourceID;
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 6; ++t) {
+    threads.emplace_back([t]() {
+      for (int i = 0; i < 256; ++i) {
+        std::string group(18, static_cast<char>(i));
+        const auto id = ResourceID::ForPlacementGroup(ResourceID::CPU(), group, t);
+        EXPECT_EQ(id, ResourceID(id.Binary()));
+        EXPECT_EQ(id.Family().group, group);
+        EXPECT_EQ(id.Wildcard(),
+                  ResourceID::ForPlacementGroup(ResourceID::CPU(), group, -1));
+      }
+    });
+  }
+  for (auto &thread : threads) thread.join();
 }
 
 TEST_F(SchedulingIDsTest, UnitInstanceResourceTest) {

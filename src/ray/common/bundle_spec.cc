@@ -22,7 +22,7 @@
 namespace ray {
 
 void BundleSpecification::ComputeResources() {
-  auto unit_resource = MapFromProtobuf(message_->unit_resources());
+  const auto &unit_resource = message_->unit_resources();
 
   if (unit_resource.empty()) {
     // A static nil object is used here to avoid allocating the empty object every time.
@@ -30,8 +30,10 @@ void BundleSpecification::ComputeResources() {
         std::make_shared<ResourceRequest>();
     unit_resource_ = nil_unit_resource;
   } else {
-    unit_resource_ = std::make_shared<ResourceRequest>(ResourceMapToResourceRequest(
-        unit_resource, /*requires_object_store_memory=*/false));
+    unit_resource_ = std::make_shared<ResourceRequest>();
+    for (const auto &[name, amount] : unit_resource) {
+      unit_resource_->Set(ResourceID(name), FixedPoint(amount));
+    }
 
     // Set LabelSelector required for scheduling this bundle if specified.
     // Parses string map from proto to LabelSelector data type.
@@ -39,25 +41,31 @@ void BundleSpecification::ComputeResources() {
   }
 }
 
+void BundleSpecification::ForEachResource(
+    const std::function<void(std::optional<ResourceID>, ResourceID, FixedPoint)> &visit)
+    const {
+  const auto &group = message_->bundle_id().placement_group_id();
+  const auto marker = ResourceID::BundleMarker();
+  auto emit = [&](ResourceID id, FixedPoint amount) {
+    auto key = ResourceID::ForPlacementGroup(id, group, Index());
+    const std::optional<ResourceID> base =
+        id == marker ? std::nullopt : std::make_optional(id);
+    visit(base, key, amount);
+    visit(base, key.Wildcard(), amount);
+  };
+  for (const auto &[id, amount] : unit_resource_->GetResourceSet().Resources()) {
+    // The reserved synthetic marker takes precedence over a custom "bundle".
+    if (id != marker) emit(id, amount);
+  }
+  emit(marker, FixedPoint(1000));
+}
+
 void BundleSpecification::ForEachFormattedResource(
     const std::function<void(std::optional<ResourceID>, const std::string &, FixedPoint)>
         &visit) const {
-  const auto group = PlacementGroupId().Hex();
-  const auto index = Index();
-  auto emit =
-      [&](std::optional<ResourceID> base, const std::string &name, FixedPoint amount) {
-        visit(base, FormatPlacementGroupResource(name, group, index), amount);
-        visit(base, FormatPlacementGroupResource(name, group, -1), amount);
-      };
-  for (const auto &[id, amount] : unit_resource_->GetResourceSet().Resources()) {
-    const auto name = id.Binary();
-    // The synthetic marker has always taken precedence over a user key
-    // with this reserved name.
-    if (name != kBundle_ResourceLabel) {
-      emit(id, name, amount);
-    }
-  }
-  emit(std::nullopt, kBundle_ResourceLabel, FixedPoint(1000));
+  ForEachResource([&](std::optional<ResourceID> base, ResourceID id, FixedPoint amount) {
+    visit(base, id.Binary(), amount);
+  });
 }
 
 absl::flat_hash_map<std::string, double> BundleSpecification::GetFormattedResources()

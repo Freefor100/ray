@@ -36,6 +36,18 @@ class ResourceSet {
   using ResourceIdIterator =
       boost::select_first_range<absl::flat_hash_map<ResourceID, FixedPoint>>;
 
+  /// Intern wire keys directly. Do not copy the protobuf map and all its
+  /// string keys into a second name-to-quantity map first.
+  template <typename Map>
+  static std::shared_ptr<ResourceSet> FromResourceMap(const Map &items) {
+    auto out = std::make_shared<ResourceSet>();
+    out->resources_.reserve(items.size());
+    for (const auto &[name, quantity] : items) {
+      out->Set(ResourceID(name), FixedPoint(quantity));
+    }
+    return out;
+  }
+
   static std::shared_ptr<ResourceSet> Nil() {
     static auto nil = std::make_shared<ResourceSet>();
     return nil;

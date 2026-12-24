@@ -68,6 +68,11 @@ class BundleSpecification : public MessageWrapper<rpc::Bundle> {
   /// \return The resources that will be acquired by this bundle.
   const ResourceRequest &GetRequiredResources() const;
 
+  /// Visit the indexed key and its wildcard without materializing either name.
+  void ForEachResource(
+      const std::function<void(std::optional<ResourceID>, ResourceID, FixedPoint)> &visit)
+      const;
+
   /// Format the two labels for each resource on demand. The callback gets
   /// the original resource ID (nullopt for the synthetic bundle marker), the
   /// formatted name and the quantity. No names are stored in the spec.

@@ -52,16 +52,14 @@ void GcsResourceManager::ConsumeSyncMessages(
         } else if (message_type == syncer::MessageType::RESOURCE_VIEW) {
           for (const auto &message : messages) {
             auto consume = [&](syncer::ResourceViewSyncMessage &view) {
-              if (!view.ParseFromString(message->sync_message()) ||
-                  !ExpandResourceView(view)) {
+              if (!view.ParseFromString(message->sync_message())) {
                 RAY_LOG(WARNING) << "Ignoring invalid resource view";
                 return;
               }
               UpdateFromResourceView(NodeID::FromBinary(message->node_id()), view);
             };
             if (RayConfig::instance().enable_compact_resource_view()) {
-              // The expanded view is consumed synchronously. Reclaim the
-              // temporary entries and both maps as a unit after this report.
+              // Nothing referring to the temporary view escapes this callback.
               alignas(std::max_align_t) char storage[8192];
               google::protobuf::Arena arena(storage, sizeof(storage));
               consume(*google::protobuf::Arena::Create<syncer::ResourceViewSyncMessage>(
@@ -154,6 +152,17 @@ void GcsResourceManager::UpdateFromResourceView(
   if (node_id == local_node_id_) {
     return;
   }
+  if (resource_view_sync_message.has_compact()) {
+    // Raylet permits snapshots before ALIVE. GCS must never recreate a
+    // node that has already been removed.
+    if (!node_resource_usages_.contains(node_id)) return;
+    std::vector<ResourceID> ids;
+    if (cluster_resource_manager_.UpdateNode(
+            scheduling::NodeID(node_id.Binary()), resource_view_sync_message, &ids)) {
+      SaveCompactUsage(node_id, resource_view_sync_message, ids);
+    }
+    return;
+  }
   // We will only update the node's resources if it's from resource view reports.
   if (!cluster_resource_manager_.UpdateNode(scheduling::NodeID(node_id.Binary()),
                                             resource_view_sync_message)) {
@@ -185,7 +194,17 @@ void GcsResourceManager::HandleGetAllResourceUsage(
     for (const auto &usage : node_resource_usages_) {
       // Aggregate the load reported by each raylet.
       FillAggregateLoad(usage.second, &aggregate_load);
-      batch.add_batch()->CopyFrom(usage.second);
+      auto *result = batch.add_batch();
+      result->CopyFrom(usage.second);
+      const auto pending = compact_usage_.find(usage.first);
+      if (pending != compact_usage_.end()) {
+        for (const auto &[id, value] : pending->second.total) {
+          (*result->mutable_resources_total())[id.Binary()] = value;
+        }
+        for (const auto &[id, value] : pending->second.available) {
+          (*result->mutable_resources_available())[id.Binary()] = value;
+        }
+      }
     }
 
     for (const auto &demand : aggregate_load) {
@@ -218,9 +237,55 @@ void GcsResourceManager::HandleGetAllResourceUsage(
   ++counts_[CountType::GET_ALL_RESOURCE_USAGE_REQUEST];
 }
 
+void GcsResourceManager::SaveCompactUsage(const NodeID &node_id,
+                                          const syncer::ResourceViewSyncMessage &view,
+                                          const std::vector<ResourceID> &ids) {
+  auto it = node_resource_usages_.find(node_id);
+  if (it == node_resource_usages_.end()) return;
+  auto &pending = compact_usage_[node_id];
+  auto &data = it->second;
+  // An omitted total map retains the previous total, even across formats.
+  // Available is a full replacement, including when the new map is empty.
+  data.clear_resources_available();
+  pending.available.clear();
+  bool has_total = false;
+  size_t i = 0;
+  for (const auto &entry : view.compact().resources()) {
+    if (entry.has_total()) {
+      if (!has_total) {
+        pending.total.clear();
+        data.clear_resources_total();
+        has_total = true;
+      }
+      pending.total.emplace_back(ids[i], entry.total());
+    }
+    if (entry.has_available()) pending.available.emplace_back(ids[i], entry.available());
+    ++i;
+  }
+
+  if (view.idle_duration_ms() > 0 || view.compact().activity_refs().empty()) {
+    gcs_node_manager_.UpdateAliveNode(node_id, view);
+  } else {
+    // The public node snapshot needs only activity strings, not both maps.
+    syncer::ResourceViewSyncMessage snapshot;
+    snapshot.set_idle_duration_ms(view.idle_duration_ms());
+    snapshot.set_is_draining(view.is_draining());
+    ExpandResourceActivity(view, ids, snapshot.mutable_node_activity());
+    gcs_node_manager_.UpdateAliveNode(node_id, snapshot);
+  }
+}
+
 void GcsResourceManager::UpdateNodeResourceUsage(
     const NodeID &node_id,
     const syncer::ResourceViewSyncMessage &resource_view_sync_message) {
+  if (resource_view_sync_message.has_compact()) {
+    NodeResourceSet total, available;
+    std::vector<ResourceID> ids;
+    if (DecodeResourceView(resource_view_sync_message, total, available, &ids)) {
+      SaveCompactUsage(node_id, resource_view_sync_message, ids);
+    }
+    return;
+  }
   // Note: This may be inconsistent with autoscaler state, which is
   // not reported as often as a Ray Syncer message.
   gcs_node_manager_.UpdateAliveNode(node_id, resource_view_sync_message);
@@ -233,8 +298,12 @@ void GcsResourceManager::UpdateNodeResourceUsage(
     return;
   }
   if (resource_view_sync_message.resources_total_size() > 0) {
+    compact_usage_.erase(node_id);
     (*iter->second.mutable_resources_total()) =
         resource_view_sync_message.resources_total();
+  } else if (auto pending = compact_usage_.find(node_id);
+             pending != compact_usage_.end()) {
+    pending->second.available.clear();
   }
 
   (*iter->second.mutable_resources_available()) =
@@ -275,6 +344,7 @@ void GcsResourceManager::OnNodeAdd(const rpc::GcsNodeInfo &node) {
 
 void GcsResourceManager::OnNodeDead(const NodeID &node_id) {
   node_resource_usages_.erase(node_id);
+  compact_usage_.erase(node_id);
   cluster_resource_manager_.RemoveNode(scheduling::NodeID(node_id.Binary()));
   num_alive_nodes_--;
 }

@@ -14,15 +14,25 @@
 
 #include "ray/common/scheduling/placement_group_util.h"
 
-#include <regex>
+#include <charconv>
 #include <string>
 
 #include "ray/util/logging.h"
 
 namespace ray {
 
+std::optional<ResourceID> LegacyPlacementGroupWildcard(ResourceID id) {
+  auto legacy = ParsePgFormattedResource(id.Binary(), true, true);
+  if (!legacy) return std::nullopt;
+  if (legacy->bundle_index == -1) return id;
+  return ResourceID(legacy->original_resource + "_group_" + legacy->group_id);
+}
+
 bool IsCPUOrPlacementGroupCPUResource(ResourceID resource_id) {
-  if (resource_id.IsPredefinedResource()) {
+  if (resource_id.IsPlacementGroup()) {
+    return resource_id.Family().base_id == ResourceID::CPU().ToInt();
+  }
+  if (!resource_id.MayHaveLegacyGroupName()) {
     return resource_id == ResourceID::CPU();
   }
 
@@ -39,38 +49,34 @@ bool IsCPUOrPlacementGroupCPUResource(ResourceID resource_id) {
 
 std::optional<PgFormattedResourceData> ParsePgFormattedResource(
     const std::string &resource, bool for_wildcard_resource, bool for_indexed_resource) {
-  // Check if it is a wildcard pg resource.
-  PgFormattedResourceData data;
-  std::smatch match_groups;
-  RAY_CHECK(for_wildcard_resource || for_indexed_resource)
-      << "Either one of for_wildcard_resource or for_indexed_resource must be true";
-
-  if (for_wildcard_resource) {
-    static const std::regex wild_card_resource_pattern("^(.*)_group_([0-9a-f]+)$");
-
-    if (std::regex_match(resource, match_groups, wild_card_resource_pattern) &&
-        match_groups.size() == 3) {
-      data.original_resource = match_groups[1].str();
-      data.bundle_index = -1;
-      data.group_id = match_groups[2].str();
-      return data;
-    }
+  RAY_CHECK(for_wildcard_resource || for_indexed_resource);
+  constexpr absl::string_view delimiter = "_group_";
+  absl::string_view name(resource);
+  auto pos = name.rfind(delimiter);
+  if (pos == absl::string_view::npos ||
+      name.substr(0, pos).find_first_of("\r\n") != absl::string_view::npos)
+    return std::nullopt;
+  auto group = name.substr(pos + delimiter.size());
+  if (group.empty()) return std::nullopt;
+  if (for_wildcard_resource &&
+      group.find_first_not_of("0123456789abcdef") == absl::string_view::npos) {
+    return PgFormattedResourceData{resource.substr(0, pos), -1, std::string(group)};
   }
-
-  // Check if it is a regular pg resource.
-  if (for_indexed_resource) {
-    static const std::regex pg_resource_pattern("^(.+)_group_(\\d+)_([0-9a-zA-Z]+)");
-    if (std::regex_match(resource, match_groups, pg_resource_pattern) &&
-        match_groups.size() == 4) {
-      data.original_resource = match_groups[1].str();
-      data.bundle_index = stoi(match_groups[2].str());
-      data.group_id = match_groups[3].str();
-      return data;
-    }
-  }
-
-  // If it is not a wildcard or pg formatted resource, return nullopt.
-  return std::nullopt;
+  if (!for_indexed_resource || !pos) return std::nullopt;
+  const auto sep = group.find('_');
+  if (sep == absl::string_view::npos || !sep || sep + 1 == group.size())
+    return std::nullopt;
+  int64_t index = 0;
+  const auto *end = group.data() + sep;
+  const auto result = std::from_chars(group.data(), end, index);
+  if (result.ec != std::errc{} || result.ptr != end || group[0] == '-')
+    return std::nullopt;
+  group.remove_prefix(sep + 1);
+  if (group.find_first_not_of(
+          "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") !=
+      absl::string_view::npos)
+    return std::nullopt;
+  return PgFormattedResourceData{resource.substr(0, pos), index, std::string(group)};
 }
 
 }  // namespace ray

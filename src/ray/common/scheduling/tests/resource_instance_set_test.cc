@@ -28,6 +28,32 @@ using Demands = absl::flat_hash_map<std::string, FixedPoint>;
 }  // namespace
 class NodeResourceInstanceSetTest : public ::testing::Test {};
 
+TEST_F(NodeResourceInstanceSetTest, GroupIndexRemovalAndRollback) {
+  const auto gpu = ResourceID::GPU();
+  const auto a = ResourceID::ForPlacementGroup(gpu, std::string(18, 'a'), 7);
+  const auto b = ResourceID::ForPlacementGroup(gpu, std::string(18, 'b'), 7);
+  NodeResourceInstanceSet instances;
+  instances.Set(a, {0, 1})
+      .Set(a.Wildcard(), {0, 1})
+      .Set(b, {1, 0})
+      .Set(b.Wildcard(), {1, 0});
+  ResourceSet request;
+  request.Set(a.Wildcard(), .5);
+  request.Set(b.Wildcard(), 2);
+  const auto initial = instances;
+  EXPECT_FALSE(instances.TryAllocate(request));
+  EXPECT_EQ(initial, instances);
+  instances.Remove(a);
+  request.Set(b.Wildcard(), 0);
+  EXPECT_FALSE(instances.TryAllocate(request));
+  instances.Set(a, {0, 1});
+  auto allocated = instances.TryAllocate(request);
+  ASSERT_TRUE(allocated);
+  EXPECT_EQ(allocated->at(a), allocated->at(a.Wildcard()));
+  EXPECT_EQ(allocated->at(a)[1], FixedPoint(.5));
+  EXPECT_EQ(instances.Sum(b), FixedPoint(1));
+}
+
 TEST_F(NodeResourceInstanceSetTest, TestConstructor) {
   NodeResourceInstanceSet r1 =
       NodeResourceInstanceSet(NodeResourceSet(Capacities{{"CPU", 2}, {"GPU", 2}}));

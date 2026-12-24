@@ -11,6 +11,7 @@ ray_cc_library(
     ],
     deps = [
         "//src/ray/common:constants",
+        "//src/ray/common:id",
         "//src/ray/common:ray_config",
         "//src/ray/util:logging",
         "@boost//:algorithm",

@@ -166,14 +166,9 @@ class NodeResourceInstanceSet {
   /// Map from the resource IDs to the resource instance values.
   absl::flat_hash_map<ResourceID, std::vector<FixedPoint>> resources_;
 
-  /// This is a derived map from the resources_ map. The map aggregates all the current
-  /// placement group indexed resources in resources_ by their original resource id and
-  /// pd id. The key of the map is the original resource id. The value is a map of pg id
-  /// to the corresponding placement group indexed resource ids. This map should always
-  /// be consistent with the resources_ map.
-  absl::flat_hash_map<ResourceID,
-                      absl::flat_hash_map<std::string, absl::flat_hash_set<ResourceID>>>
-      pg_indexed_resources_;
+  /// A wildcard identifies both the base resource and the PG. Maintain only
+  /// the currently installed indexed resources, independently of pending leases.
+  absl::flat_hash_map<ResourceID, absl::flat_hash_set<ResourceID>> pg_indexed_resources_;
 };
 
 }  // namespace ray

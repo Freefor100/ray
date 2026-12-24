@@ -493,38 +493,19 @@ bool LocalResourceManager::ResourcesExist(scheduling::ResourceID resource_id) co
 absl::flat_hash_map<std::string, LocalResourceManager::ResourceUsage>
 LocalResourceManager::GetResourceUsageMap() const {
   const auto &local_resources = GetLocalResources();
-  const auto avail_map = local_resources.GetAvailableResourceInstances()
-                             .ToNodeResourceSet()
-                             .GetResourceMap();
-  const auto total_map =
-      local_resources.GetTotalResourceInstances().ToNodeResourceSet().GetResourceMap();
-
+  const auto available =
+      local_resources.GetAvailableResourceInstances().ToNodeResourceSet();
+  const auto totals = local_resources.GetTotalResourceInstances().ToNodeResourceSet();
   absl::flat_hash_map<std::string, ResourceUsage> resource_usage_map;
-  for (const auto &it : total_map) {
-    const auto &resource = it.first;
-    auto total = it.second;
-    auto avail_it = avail_map.find(resource);
-    double avail = avail_it == avail_map.end() ? 0 : avail_it->second;
-
-    // Ignore the node IP resource. It is useless to track because it is
-    // for the affinity purpose.
-    std::string prefix("node:");
-    if (resource.compare(0, prefix.size(), prefix) == 0) {
-      continue;
-    }
-
-    // TODO(sang): Right now, we just skip pg resource.
-    // Process pg resources properly.
-    const auto &data = ParsePgFormattedResource(
-        resource, /*for_wildcard_resource*/ true, /*for_indexed_resource*/ true);
-    if (data) {
-      continue;
-    }
-
-    resource_usage_map[resource].avail = avail;
-    resource_usage_map[resource].used = total - avail;
+  for (const auto &[id, total] : totals.ExplicitResources()) {
+    if (PlacementGroupWildcard(id)) continue;
+    auto name = id.Binary();
+    if (name.compare(0, 5, "node:") == 0) continue;
+    const auto avail = available.Get(id).Double();
+    auto &usage = resource_usage_map[std::move(name)];
+    usage.avail = avail;
+    usage.used = total.Double() - avail;
   }
-
   return resource_usage_map;
 }
 

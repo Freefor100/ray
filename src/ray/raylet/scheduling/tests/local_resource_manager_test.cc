@@ -466,7 +466,13 @@ TEST_F(LocalResourceManagerTest, CompactViewRoundTrip) {
     EXPECT_LT(after.ByteSizeLong(), before.ByteSizeLong());
     ASSERT_TRUE(after.ParseFromString(after.SerializeAsString()));
     NodeResourceSet total, available;
-    ASSERT_TRUE(DecodeResourceView(after, total, available));
+    std::vector<ResourceID> ordered;
+    ASSERT_TRUE(DecodeResourceView(after, total, available, &ordered));
+    syncer::ResourceViewSyncMessage activity;
+    ExpandResourceActivity(after, ordered, activity.mutable_node_activity());
+    ASSERT_EQ(activity.node_activity_size(), before.node_activity_size());
+    for (int i = 0; i < before.node_activity_size(); ++i)
+      EXPECT_EQ(activity.node_activity(i), before.node_activity(i));
     ASSERT_TRUE(ExpandResourceView(after));
     EXPECT_FALSE(after.has_compact());
     EXPECT_EQ(after.resources_total_size(), before.resources_total_size());

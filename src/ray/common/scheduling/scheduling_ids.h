@@ -14,13 +14,13 @@
 
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
-#include "absl/strings/match.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "ray/common/constants.h"
@@ -45,7 +45,7 @@ inline constexpr char kBundle_ResourceLabel[] = "bundle";
 /// Class to map string IDs to unique integer IDs and back.
 class StringIdMap {
  public:
-  StringIdMap() {}
+  explicit StringIdMap(bool resource_names = false) : resource_names_(resource_names) {}
   ~StringIdMap() = default;
 
   /// Get integer ID associated with an existing string ID.
@@ -59,13 +59,6 @@ class StringIdMap {
   /// \param Integre ID.
   /// \return The string ID associated with the given integer ID.
   std::string Get(uint64_t id) const;
-
-  /// Check a name in place without copying a potentially long resource label.
-  bool HasPrefix(int64_t id, absl::string_view prefix) const {
-    absl::ReaderMutexLock lock(&mutex_);
-    const auto it = int_to_string_.find(id);
-    return it != int_to_string_.end() && absl::StartsWith(it->second, prefix);
-  }
 
   /// Insert a string ID and get the associated integer ID.
   ///
@@ -86,6 +79,7 @@ class StringIdMap {
   int64_t Count();
 
  private:
+  const bool resource_names_;
   absl::flat_hash_map<std::string, int64_t> string_to_int_ ABSL_GUARDED_BY(mutex_);
   absl::flat_hash_map<int64_t, std::string> int_to_string_ ABSL_GUARDED_BY(mutex_);
   const std::hash<std::string> hasher_{};
@@ -149,7 +143,7 @@ inline std::ostream &operator<<(
 template <>
 inline StringIdMap &BaseSchedulingID<SchedulingIDTag::Resource>::GetMap() {
   static std::unique_ptr<StringIdMap> singleton_map{[]() {
-    std::unique_ptr<StringIdMap> map_ptr(new StringIdMap());
+    std::unique_ptr<StringIdMap> map_ptr(new StringIdMap(/*resource_names=*/true));
     map_ptr->InsertOrDie(kCPU_ResourceLabel, CPU)
         .InsertOrDie(kGPU_ResourceLabel, GPU)
         .InsertOrDie(kObjectStoreMemory_ResourceLabel, OBJECT_STORE_MEM)
@@ -163,6 +157,13 @@ namespace scheduling {
 /// The actual scheduling id definitions which are used in scheduler.
 using NodeID = BaseSchedulingID<SchedulingIDTag::Node>;
 
+/// Immutable, process-local descriptor shared by every slot of one PG resource.
+/// The group is binary, never the hexadecimal spelling used by legacy RPCs.
+struct PlacementResourceFamily {
+  int64_t base_id;
+  std::string group;
+};
+
 class ResourceID : public BaseSchedulingID<SchedulingIDTag::Resource> {
  public:
   explicit ResourceID(const std::string &name) : BaseSchedulingID(name) {}
@@ -175,8 +176,30 @@ class ResourceID : public BaseSchedulingID<SchedulingIDTag::Resource> {
     return id_ >= 0 && id_ < PredefinedResourcesEnum_MAX;
   }
 
-  bool IsImplicitResource() const {
-    return !IsPredefinedResource() && GetMap().HasPrefix(id_, kImplicitResourcePrefix);
+  /// Ordinary resource hashes and PG handles occupy disjoint positive ranges.
+  /// Bits 62 and 61 mark PG and implicit resources. PG bits 32..60 select
+  /// a family. Bits 0..31 store index+1, with zero denoting the wildcard.
+  /// Never send this integer to another process.
+  static ResourceID ForPlacementGroup(ResourceID base,
+                                      absl::string_view binary_group,
+                                      int64_t bundle_index);
+  bool IsPlacementGroup() const { return id_ >= 0 && (id_ & kGroupBit); }
+  bool IsImplicitResource() const { return id_ >= 0 && (id_ & kImplicitBit); }
+  bool MayHaveLegacyGroupName() const {
+    return id_ >= 0 && !(id_ & kGroupBit) && (id_ & kLegacyBit);
+  }
+  /// The following accessors require IsPlacementGroup().
+  int64_t BundleIndex() const {
+    return static_cast<int64_t>(static_cast<uint32_t>(id_)) - 1;
+  }
+  ResourceID Wildcard() const { return ResourceID(id_ & ~int64_t{0xffffffff}); }
+  ResourceID WithBundleSlot(uint32_t slot) const {
+    return ResourceID(Wildcard().ToInt() | slot);
+  }
+  const PlacementResourceFamily &Family() const;
+  static ResourceID BundleMarker() {
+    static const ResourceID marker(kBundle_ResourceLabel);
+    return marker;
   }
 
   /// Resource ID of CPU.
@@ -199,6 +222,12 @@ class ResourceID : public BaseSchedulingID<SchedulingIDTag::Resource> {
   friend void SetUnitInstanceResourceIds(absl::flat_hash_set<ResourceID> ids);
 
  private:
+  friend class ::ray::StringIdMap;
+  static constexpr int64_t kGroupBit = int64_t{1} << 62;
+  static constexpr int64_t kImplicitBit = int64_t{1} << 61;
+  // On ordinary IDs, reserve one bit for the uncommon noncanonical spelling.
+  static constexpr int64_t kLegacyBit = int64_t{1} << 60;
+
   /// Return the IDs of all unit-instance resources.
   static absl::flat_hash_set<int64_t> &UnitInstanceResources();
 };

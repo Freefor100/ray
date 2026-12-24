@@ -17,6 +17,7 @@
 
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
@@ -155,6 +156,19 @@ class GcsResourceManager : public rpc::NodeResourceInfoGcsServiceHandler,
   /// io context. This is to ensure thread safety. Ideally, all public
   /// funciton needs to post job to this io_context.
   instrumented_io_context &io_context_;
+
+  // Preserve exact API doubles (including explicit zeros) separately from
+  // scheduling's fixed-point values. Never derive reports from speculative
+  // GCS deductions. Only the most recent value of each map is retained.
+  struct CompactUsage {
+    using Values = std::vector<std::pair<scheduling::ResourceID, double>>;
+    Values total;
+    Values available;
+  };
+  absl::flat_hash_map<NodeID, CompactUsage> compact_usage_;
+  void SaveCompactUsage(const NodeID &node_id,
+                        const syncer::ResourceViewSyncMessage &view,
+                        const std::vector<scheduling::ResourceID> &ids);
 
   /// Newest resource usage of all nodes.
   absl::flat_hash_map<NodeID, rpc::ResourcesData> node_resource_usages_;

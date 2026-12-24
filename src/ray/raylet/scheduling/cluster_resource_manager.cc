@@ -80,11 +80,12 @@ void ClusterResourceManager::AddOrUpdateNode(scheduling::NodeID node_id,
 
 bool ClusterResourceManager::UpdateNode(
     scheduling::NodeID node_id,
-    const syncer::ResourceViewSyncMessage &resource_view_sync_message) {
+    const syncer::ResourceViewSyncMessage &resource_view_sync_message,
+    std::vector<scheduling::ResourceID> *ordered_ids) {
   NodeResourceSet total;
   NodeResourceSet available;
   if (resource_view_sync_message.has_compact()) {
-    if (!DecodeResourceView(resource_view_sync_message, total, available)) {
+    if (!DecodeResourceView(resource_view_sync_message, total, available, ordered_ids)) {
       RAY_LOG(WARNING) << "Ignoring invalid compact resource view";
       return false;
     }
@@ -94,10 +95,12 @@ bool ClusterResourceManager::UpdateNode(
   } else if (!nodes_.contains(node_id)) {
     return false;
   } else {
-    total =
-        NodeResourceSet(MapFromProtobuf(resource_view_sync_message.resources_total()));
-    available = NodeResourceSet(
-        MapFromProtobuf(resource_view_sync_message.resources_available()));
+    for (const auto &[name, amount] : resource_view_sync_message.resources_total()) {
+      total.Set(scheduling::ResourceID(name), FixedPoint(amount));
+    }
+    for (const auto &[name, amount] : resource_view_sync_message.resources_available()) {
+      available.Set(scheduling::ResourceID(name), FixedPoint(amount));
+    }
   }
 
   auto node_labels = MapFromProtobuf(resource_view_sync_message.labels());

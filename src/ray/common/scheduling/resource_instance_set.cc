@@ -49,30 +49,12 @@ bool NodeResourceInstanceSet::Has(ResourceID resource_id) const {
 void NodeResourceInstanceSet::Remove(ResourceID resource_id) {
   resources_.erase(resource_id);
 
-  if (resource_id.IsPredefinedResource()) {
-    return;
-  }
-  // Remove from the pg_indexed_resources_ as well
-  auto data = ParsePgFormattedResource(resource_id.Binary(),
-                                       /*for_wildcard_resource=*/false,
-                                       /*for_indexed_resource=*/true);
-  if (data) {
-    ResourceID original_resource_id(data->original_resource);
-
-    auto pg_resource_map_it = pg_indexed_resources_.find(original_resource_id);
-    if (pg_resource_map_it != pg_indexed_resources_.end()) {
-      auto resource_set_it = pg_resource_map_it->second.find(data->group_id);
-
-      if (resource_set_it != pg_resource_map_it->second.end()) {
-        resource_set_it->second.erase(resource_id);
-        if (resource_set_it->second.empty()) {
-          pg_resource_map_it->second.erase(data->group_id);
-        }
-        if (pg_resource_map_it->second.empty()) {
-          pg_indexed_resources_.erase(original_resource_id);
-        }
-      }
-    }
+  const auto wildcard = PlacementGroupWildcard(resource_id);
+  if (!wildcard || *wildcard == resource_id) return;
+  auto it = pg_indexed_resources_.find(*wildcard);
+  if (it != pg_indexed_resources_.end()) {
+    it->second.erase(resource_id);
+    if (it->second.empty()) pg_indexed_resources_.erase(it);
   }
 }
 
@@ -97,26 +79,15 @@ NodeResourceInstanceSet &NodeResourceInstanceSet::Set(ResourceID resource_id,
   RAY_CHECK(!instances.empty());
   if (resource_id.IsImplicitResource() && instances[0] == FixedPoint(1)) {
     // This is the default value so there is no need to store it.
-    resources_.erase(resource_id);
+    Remove(resource_id);
   } else {
     const bool is_new_key =
         resources_.insert_or_assign(resource_id, std::move(instances)).second;
 
-    if (is_new_key && !resource_id.IsPredefinedResource()) {
-      // Popluate the pg_indexed_resources_map_
-      // TODO(myan): The parsing of the resource_id String can be costly. The current
-      // benchmark shows no observable impact for now. But in the future, ideas of
-      // improvement are: (1) to add the placement group id as well as the bundle index
-      // inside the ResourceID class. And instead of parse the String, leveraging the
-      // fields in the ResourceID class directly; (2) to update the pg resource id format
-      // to start with a special prefix so that we can do "startwith" instead of regex
-      // match which is less costly
-      auto data = ParsePgFormattedResource(resource_id.Binary(),
-                                           /*for_wildcard_resource=*/false,
-                                           /*for_indexed_resource=*/true);
-      if (data) {
-        pg_indexed_resources_[ResourceID(data->original_resource)][data->group_id]
-            .emplace(resource_id);
+    if (is_new_key) {
+      const auto wildcard = PlacementGroupWildcard(resource_id);
+      if (wildcard && *wildcard != resource_id) {
+        pg_indexed_resources_[*wildcard].emplace(resource_id);
       }
     }
   }
@@ -182,116 +153,50 @@ NodeResourceInstanceSet::TryAllocate(const ResourceSet &resource_demands) {
   // GPU_1_<pg_id>: [1, 0, 0], [1, 0, 0]
   // GPU_2_<pg_id>: [0, 1, 1], [0, 0, 0]
 
-  absl::flat_hash_map</* original resource id (GPU, CPU, etc.) */ ResourceID,
-                      std::vector<std::pair</* actual resource id */ ResourceID,
-                                            PgFormattedResourceData>>>
-      pg_resource_map;
-
-  for (const auto &[resource_id, demand] : resource_demands.Resources()) {
-    auto data = resource_id.IsPredefinedResource()
-                    ? std::nullopt
-                    : ParsePgFormattedResource(resource_id.Binary(),
-                                               /*for_wildcard_resource*/ true,
-                                               /*for_indexed_resource*/ true);
-
-    if (data) {
-      // Aggregate based on resource type
-      ResourceID original_resource_id{data->original_resource};
-      pg_resource_map[original_resource_id].emplace_back(resource_id, data.value());
-    } else {
-      // Directly allocate the resources if the resource is not with a placement group
-      auto allocation = TryAllocate(resource_id, demand);
-      if (allocation) {
-        // Even if allocation failed we need to remember partial allocations to
-        // correctly free resources.
-        allocations[resource_id] = std::move(*allocation);
-      } else {
-        // Allocation failed. Restore partially allocated resources.
-        for (const auto &[id, allocated] : allocations) {
-          Free(id, allocated);
-        }
-        return std::nullopt;
+  // The indexed ID and the wildcard share the same high bits. Grouping
+  // by wildcard also keeps different PGs with the same base resource apart.
+  absl::flat_hash_map<ResourceID, std::optional<ResourceID>> requests;
+  auto rollback = [&]() {
+    for (const auto &[id, allocated] : allocations) Free(id, allocated);
+    return std::nullopt;
+  };
+  for (const auto &[id, demand] : resource_demands.Resources()) {
+    if (auto wildcard = PlacementGroupWildcard(id)) {
+      auto &index = requests[*wildcard];
+      if (*wildcard != id) {
+        if (index) return rollback();
+        index = id;
       }
+    } else {
+      auto allocation = TryAllocate(id, demand);
+      if (!allocation) return rollback();
+      allocations.emplace(id, std::move(*allocation));
     }
   }
-
-  // Handle the resource allocation for resources with placement group
-  for (const auto &[original_resource_id, resource_id_vector] : pg_resource_map) {
-    // Assuming exactly 1 placement group and at most 1 bundle index can be specified in
-    // the resource requirement for a single resource type
-    // Also assuming the wildcard resource id will always exist in the resource_demands
-    // no matter how the resource requirement is specified in task
-    std::optional<std::vector<FixedPoint>> wildcard_allocation;
-    const ResourceID *wildcard_resource_id = nullptr;
-    const std::string *pg_id = nullptr;
-
-    // Allocate indexed resource
-    if (resource_id_vector.size() == 1) {
-      // The case where no bundle index is specified
-      // Iterate through the bundles with the same original resource and pg_id to find
-      // the first one with enough space
-      bool found = false;
-      wildcard_resource_id = &resource_id_vector[0].first;
-      pg_id = &resource_id_vector[0].second.group_id;
-
-      auto pg_index_resources_it = pg_indexed_resources_.find(original_resource_id);
-      if (pg_index_resources_it != pg_indexed_resources_.end()) {
-        auto index_resources_it = pg_index_resources_it->second.find(*pg_id);
-        if (index_resources_it != pg_index_resources_it->second.end()) {
-          for (ResourceID indexed_resource_id : index_resources_it->second) {
-            if (Has(indexed_resource_id)) {
-              wildcard_allocation = TryAllocate(
-                  indexed_resource_id, resource_demands.Get(*wildcard_resource_id));
-              if (wildcard_allocation) {
-                // Found the allocation in a bundle
-                allocations[indexed_resource_id] = *wildcard_allocation;
-                found = true;
-                break;
-              }
-            }
-          }
-        }
-      }
-
-      if (!found) {
-        // No bundle can fit the required resources, allocation failed
-        for (const auto &[resource_id, allocation] : allocations) {
-          Free(resource_id, allocation);
-        }
-        return std::nullopt;
-      }
+  for (const auto &[wildcard, index] : requests) {
+    if (!resource_demands.Has(wildcard)) return rollback();
+    auto allocate = [&](ResourceID id, FixedPoint demand) {
+      auto allocation = TryAllocate(id, demand);
+      if (!allocation) return false;
+      AllocateWithReference(*allocation, wildcard);
+      allocations.emplace(id, *allocation);
+      allocations.emplace(wildcard, std::move(*allocation));
+      return true;
+    };
+    if (index) {
+      if (!allocate(*index, resource_demands.Get(*index))) return rollback();
     } else {
-      // The case where the bundle index is specified
-      // For each resource type, both the wildcard resource and the indexed resource
-      // should be in the resource_demand
-      for (const std::pair<ResourceID, PgFormattedResourceData> &pair :
-           resource_id_vector) {
-        if (pair.second.bundle_index != -1) {
-          // This is the indexed resource
-          wildcard_allocation = TryAllocate(pair.first, resource_demands.Get(pair.first));
-
-          if (wildcard_allocation) {
-            allocations[pair.first] = *wildcard_allocation;
-          } else {
-            // The corresponding bundle cannot hold the required resources.
-            // Allocation failed
-            for (const auto &[resource_id, allocation] : allocations) {
-              Free(resource_id, allocation);
-            }
-            return std::nullopt;
-          }
-        } else {
-          // This is the wildcard resource
-          wildcard_resource_id = &pair.first;
+      auto it = pg_indexed_resources_.find(wildcard);
+      if (it == pg_indexed_resources_.end()) return rollback();
+      bool found = false;
+      for (ResourceID id : it->second) {
+        if (allocate(id, resource_demands.Get(wildcard))) {
+          found = true;
+          break;
         }
       }
+      if (!found) return rollback();
     }
-
-    // Allocate wildcard resource, should be consistent with the indexed resource
-    RAY_CHECK(wildcard_resource_id != nullptr);
-    RAY_CHECK(!(*wildcard_allocation).empty());
-    AllocateWithReference(*wildcard_allocation, *wildcard_resource_id);
-    allocations[*wildcard_resource_id] = std::move(*wildcard_allocation);
   }
 
   return std::make_optional<absl::flat_hash_map<ResourceID, std::vector<FixedPoint>>>(

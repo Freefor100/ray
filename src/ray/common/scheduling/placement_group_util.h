@@ -30,6 +30,15 @@ struct PgFormattedResourceData {
   std::string group_id;
 };
 
+/// Legacy noncanonical labels are parsed only on this compatibility path.
+std::optional<ResourceID> LegacyPlacementGroupWildcard(ResourceID id);
+
+inline std::optional<ResourceID> PlacementGroupWildcard(ResourceID id) {
+  if (id.IsPlacementGroup()) return id.Wildcard();
+  if (id.MayHaveLegacyGroupName()) return LegacyPlacementGroupWildcard(id);
+  return std::nullopt;
+}
+
 /// Return whether the resource specified by the resource_id is a CPU resource
 /// or CPU resource inside a placement group.
 bool IsCPUOrPlacementGroupCPUResource(ResourceID resource_id);

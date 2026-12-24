@@ -17,7 +17,6 @@
 #include <cctype>
 #include <fstream>
 #include <memory>
-#include <string>
 #include <unordered_set>
 #include <vector>
 
@@ -132,9 +131,8 @@ void NewPlacementGroupResourceManager::CommitBundle(
   const auto &task_resource_instances = *bundle_state->resources_;
 
   auto &local = cluster_resource_scheduler_.GetLocalResourceManager();
-  bundle_spec.ForEachFormattedResource(
-      [&](std::optional<ResourceID> base, const std::string &name, FixedPoint amount) {
-        const ResourceID id(name);
+  bundle_spec.ForEachResource(
+      [&](std::optional<ResourceID> base, ResourceID id, FixedPoint amount) {
         bundle_state->committed_resources_.Set(id, amount);
         if (!base) {
           local.AddLocalResourceInstances(id, {amount});

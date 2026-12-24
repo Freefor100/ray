@@ -16,8 +16,10 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/strings/string_view.h"
 #include "ray/common/scheduling/resource_set.h"
 #include "src/ray/protobuf/ray_syncer.pb.h"
 
@@ -42,7 +44,8 @@ class ResourceViewEncoder {
     explicit Key(ResourceID id);
     rpc::syncer::CompactResourceView::Resource::Kind kind;
     std::string name;
-    std::string pg;
+    // Borrows the immutable, process-lifetime family storage.
+    absl::string_view pg;
     uint32_t bundle = 0;
   };
 
@@ -50,13 +53,20 @@ class ResourceViewEncoder {
   absl::flat_hash_map<ResourceID, uint32_t> refs_;
 };
 
-/// Expand only at the GCS boundary where string maps and diagnostics are
-/// still exposed by the node state and resource usage APIs.
+/// Compatibility conversion for consumers that require protobuf string maps.
 bool ExpandResourceView(rpc::syncer::ResourceViewSyncMessage &view);
 
-/// Raylets only need scheduling quantities. Decode both sets in one pass.
+/// Decode both sets without rendering names. Optionally retain IDs in wire
+/// order so GCS can share the same decode with usage and activity reporting.
 bool DecodeResourceView(const rpc::syncer::ResourceViewSyncMessage &view,
                         NodeResourceSet &total,
-                        NodeResourceSet &available);
+                        NodeResourceSet &available,
+                        std::vector<ResourceID> *ordered_ids = nullptr);
+
+/// Render just the referenced activity lines for the public node snapshot.
+/// Requires a successfully decoded compact view and its IDs in wire order.
+void ExpandResourceActivity(const rpc::syncer::ResourceViewSyncMessage &view,
+                            const std::vector<ResourceID> &ordered_ids,
+                            google::protobuf::RepeatedPtrField<std::string> *out);
 
 }  // namespace ray

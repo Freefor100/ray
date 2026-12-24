@@ -15,9 +15,9 @@
 #include "ray/common/scheduling/resource_view_codec.h"
 
 #include <algorithm>
-#include <charconv>
+#include <array>
 #include <cmath>
-#include <limits>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -32,53 +32,11 @@ namespace ray {
 namespace {
 using View = rpc::syncer::ResourceViewSyncMessage;
 using Entry = rpc::syncer::CompactResourceView::Resource;
-constexpr absl::string_view kGroup = "_group_";
-constexpr absl::string_view kTypes[] = {kCPU_ResourceLabel,
-                                        kMemory_ResourceLabel,
-                                        kGPU_ResourceLabel,
-                                        kObjectStoreMemory_ResourceLabel,
-                                        kBundle_ResourceLabel};
-
 static_assert(static_cast<int>(CPU) == static_cast<int>(Entry::CPU));
 static_assert(static_cast<int>(MEM) == static_cast<int>(Entry::MEMORY));
 static_assert(static_cast<int>(GPU) == static_cast<int>(Entry::GPU));
 static_assert(static_cast<int>(OBJECT_STORE_MEM) ==
               static_cast<int>(Entry::OBJECT_STORE_MEMORY));
-
-// Only split spellings that round trip exactly. Look at the final marker so
-// that custom resource names may themselves contain "_group_".
-bool SplitGroup(absl::string_view &base, std::string &pg, uint32_t &bundle) {
-  const auto pos = base.rfind(kGroup);
-  if (pos == absl::string_view::npos || pos == 0) {
-    return false;
-  }
-  auto suffix = base.substr(pos + kGroup.size());
-  constexpr auto hex_size = PlacementGroupID::Size() * 2;
-  uint32_t slot = 0;
-  if (suffix.size() > hex_size) {
-    const auto sep = suffix.size() - hex_size - 1;
-    if (sep == 0 || suffix[sep] != '_' || (sep > 1 && suffix.front() == '0')) {
-      return false;
-    }
-    const auto *end = suffix.data() + sep;
-    auto parsed = std::from_chars(suffix.data(), end, slot);
-    if (parsed.ec != std::errc{} || parsed.ptr != end ||
-        slot == std::numeric_limits<uint32_t>::max()) {
-      return false;
-    }
-    ++slot;
-    suffix.remove_prefix(sep + 1);
-  }
-  std::string bytes;
-  if (suffix.size() != hex_size || !absl::HexStringToBytes(suffix, &bytes) ||
-      absl::BytesToHexString(bytes) != suffix) {
-    return false;
-  }
-  pg = std::move(bytes);
-  bundle = slot;
-  base = base.substr(0, pos);
-  return true;
-}
 
 std::string Activity(const std::string &name) {
   return absl::StrCat("Resource: ", name, " currently in use.");
@@ -103,34 +61,41 @@ bool VisitResources(const View &view, Visitor visit) {
   if (compact.activity_refs_size() && literals != view.node_activity_size()) {
     return false;
   }
-  std::vector<std::string> hex;
-  hex.reserve(compact.pg_ids_size());
+  // One lookup per (PG, built-in type), irrespective of bundle count.
+  using Families = std::array<std::optional<ResourceID>, Entry::BUNDLE + 1>;
+  std::vector<Families> groups(compact.pg_ids_size());
   for (const auto &id : compact.pg_ids()) {
-    if (id.size() != PlacementGroupID::Size()) {
-      return false;
-    }
-    hex.push_back(absl::BytesToHexString(id));
+    if (id.size() != PlacementGroupID::Size()) return false;
   }
   for (const auto &entry : compact.resources()) {
     if ((!entry.has_total() && !entry.has_available()) || !std::isfinite(entry.total()) ||
-        !std::isfinite(entry.available()) || entry.pg_ref() > hex.size() ||
+        !std::isfinite(entry.available()) || entry.pg_ref() > groups.size() ||
         (!entry.pg_ref() && (entry.bundle() || entry.kind() == Entry::BUNDLE)) ||
         entry.kind() < Entry::CPU || entry.kind() > Entry::CUSTOM ||
         (entry.kind() != Entry::CUSTOM && !entry.custom_name().empty())) {
       return false;
     }
-    const auto base = entry.kind() == Entry::CUSTOM
-                          ? absl::string_view(entry.custom_name())
-                          : kTypes[entry.kind()];
-    if (entry.pg_ref()) {
-      const auto &id = hex[entry.pg_ref() - 1];
-      auto name = entry.bundle() ? absl::StrCat(base, kGroup, entry.bundle() - 1, "_", id)
-                                 : absl::StrCat(base, kGroup, id);
-      if (!visit(entry, std::move(name))) {
-        return false;
+    const auto kind = entry.kind();
+    const auto ref = entry.pg_ref();
+    if (ref && kind != Entry::CUSTOM) {
+      auto &family = groups[ref - 1][kind];
+      if (!family) {
+        const auto base = kind == Entry::BUNDLE ? ResourceID::BundleMarker()
+                                                : ResourceID(static_cast<int64_t>(kind));
+        family = ResourceID::ForPlacementGroup(base, compact.pg_ids(ref - 1), -1);
       }
-    } else if (!visit(entry, base)) {
-      return false;
+      if (!visit(entry, family->WithBundleSlot(entry.bundle()))) return false;
+    } else {
+      auto id = kind == Entry::CUSTOM ? ResourceID(entry.custom_name())
+                                      : ResourceID(static_cast<int64_t>(kind));
+      if (ref) {
+        if (entry.custom_name().empty() ||
+            entry.custom_name().find_first_of("\r\n") != std::string::npos)
+          return false;
+        id = ResourceID::ForPlacementGroup(
+            id, compact.pg_ids(ref - 1), static_cast<int64_t>(entry.bundle()) - 1);
+      }
+      if (!visit(entry, id)) return false;
     }
   }
   return true;
@@ -138,21 +103,21 @@ bool VisitResources(const View &view, Visitor visit) {
 }  // namespace
 
 ResourceViewEncoder::Key::Key(ResourceID id) : kind(Entry::CUSTOM) {
-  if (id.IsPredefinedResource()) {
-    kind = static_cast<Entry::Kind>(id.ToInt());
-    return;
-  }
-  const auto full = id.Binary();
-  absl::string_view base(full);
-  if (SplitGroup(base, pg, bundle)) {
-    for (int i = 0; i <= Entry::BUNDLE; ++i) {
-      if (base == kTypes[i]) {
-        kind = static_cast<Entry::Kind>(i);
-        return;
-      }
+  if (id.IsPlacementGroup()) {
+    const auto &family = id.Family();
+    pg = family.group;
+    bundle = static_cast<uint32_t>(id.BundleIndex() + 1);
+    id = ResourceID(family.base_id);
+    if (id == ResourceID::BundleMarker()) {
+      kind = Entry::BUNDLE;
+      return;
     }
   }
-  name = std::string(base);
+  if (id.IsPredefinedResource()) {
+    kind = static_cast<Entry::Kind>(id.ToInt());
+  } else {
+    name = id.Binary();
+  }
 }
 
 void ResourceViewEncoder::Encode(const NodeResourceSet &total,
@@ -164,7 +129,7 @@ void ResourceViewEncoder::Encode(const NodeResourceSet &total,
   out.mutable_resources()->Reserve(totals.size());
   refs_.clear();
   refs_.reserve(totals.size());
-  absl::flat_hash_map<std::string, uint32_t> groups;
+  absl::flat_hash_map<absl::string_view, uint32_t> groups;
   auto add = [&](ResourceID id) {
     const auto &key = keys_.try_emplace(id, id).first->second;
     auto *entry = out.add_resources();
@@ -175,7 +140,7 @@ void ResourceViewEncoder::Encode(const NodeResourceSet &total,
     if (!key.pg.empty()) {
       auto [it, inserted] = groups.try_emplace(key.pg, groups.size() + 1);
       if (inserted) {
-        out.add_pg_ids(key.pg);
+        out.add_pg_ids(key.pg.data(), key.pg.size());
       }
       entry->set_pg_ref(it->second);
       entry->set_bundle(key.bundle);
@@ -225,9 +190,8 @@ bool ExpandResourceView(View &view) {
   }
   auto *total = view.mutable_resources_total();
   auto *available = view.mutable_resources_available();
-  const bool ok = VisitResources(view, [&](const Entry &entry, auto &&name) {
-    // Keep the PG name built by VisitResources. Do not allocate it again.
-    std::string key(std::forward<decltype(name)>(name));
+  const bool ok = VisitResources(view, [&](const Entry &entry, ResourceID id) {
+    std::string key = id.Binary();
     // Most keys occur in both maps. Use one lookup per map while rejecting
     // duplicates even if one entry has only total and the other only available.
     if ((entry.has_total() ? !total->try_emplace(key, entry.total()).second
@@ -268,23 +232,39 @@ bool ExpandResourceView(View &view) {
 
 bool DecodeResourceView(const View &view,
                         NodeResourceSet &total,
-                        NodeResourceSet &available) {
+                        NodeResourceSet &available,
+                        std::vector<ResourceID> *ordered_ids) {
   absl::flat_hash_set<ResourceID> seen;
   seen.reserve(view.compact().resources_size());
-  return VisitResources(view, [&](const Entry &entry, absl::string_view name) {
-    const ResourceID id = !entry.pg_ref() && entry.kind() != Entry::CUSTOM
-                              ? ResourceID(static_cast<int64_t>(entry.kind()))
-                              : ResourceID(std::string(name));
-    if (!seen.insert(id).second) {
-      return false;
-    }
-    if (entry.has_total()) {
-      total.Set(id, FixedPoint(entry.total()));
-    }
-    if (entry.has_available()) {
-      available.Set(id, FixedPoint(entry.available()));
-    }
+  if (ordered_ids) {
+    ordered_ids->clear();
+    ordered_ids->reserve(view.compact().resources_size());
+  }
+  return VisitResources(view, [&](const Entry &entry, ResourceID id) {
+    if (!seen.insert(id).second) return false;
+    if (ordered_ids) ordered_ids->push_back(id);
+    if (entry.has_total()) total.Set(id, FixedPoint(entry.total()));
+    if (entry.has_available()) available.Set(id, FixedPoint(entry.available()));
     return true;
   });
+}
+
+void ExpandResourceActivity(const View &view,
+                            const std::vector<ResourceID> &ids,
+                            google::protobuf::RepeatedPtrField<std::string> *out) {
+  const auto &refs = view.compact().activity_refs();
+  if (refs.empty()) {
+    out->CopyFrom(view.node_activity());
+    return;
+  }
+  int literal = 0;
+  out->Clear();
+  out->Reserve(refs.size());
+  for (uint32_t ref : refs) {
+    if (ref)
+      *out->Add() = Activity(ids[ref - 1].Binary());
+    else
+      *out->Add() = view.node_activity(literal++);
+  }
 }
 }  // namespace ray

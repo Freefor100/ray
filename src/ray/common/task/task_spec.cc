@@ -63,15 +63,13 @@ void TaskSpecification::ComputeResources() {
     // A static nil object is used here to avoid allocating the empty object every time.
     required_resources_ = ResourceSet::Nil();
   } else {
-    required_resources_ =
-        std::make_shared<ResourceSet>(MapFromProtobuf(required_resources));
+    required_resources_ = ResourceSet::FromResourceMap(required_resources);
   }
 
   // Both sets are immutable. An omitted placement shape means the execution shape.
   const auto &placement = message_->required_placement_resources();
   required_placement_resources_ =
-      placement.empty() ? required_resources_
-                        : std::make_shared<ResourceSet>(MapFromProtobuf(placement));
+      placement.empty() ? required_resources_ : ResourceSet::FromResourceMap(placement);
 
   // Set LabelSelector required for scheduling if specified. Parses string map
   // from proto to LabelSelector data type.
